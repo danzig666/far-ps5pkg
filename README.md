@@ -9,6 +9,9 @@ Two ways to use it:
   modify the same images and packages, e.g. `ps5img c game.ffpfsc PPSA01234-app\` or
   `ps5img x game.pkg out\`. See [Command line](#command-line-ps5imgexe).
 
+Format notes (byte layouts, key derivation, the PS5 NAPS/Kraken layer, ArcLite internals, how everything was
+verified) are in [docs/](docs/README.md).
+
 | Format | Extensions | Read | Write |
 |---|---|---|---|
 | UFS2 image (ShadowMountPlus `.ffpkg`, PS4 download0) | `.ffpkg` | yes | yes (newfs-style, 64 KiB blocks) |
