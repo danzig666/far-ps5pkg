@@ -1,0 +1,6 @@
+LIBRARY "ps5pkg.format"
+EXPORTS
+  CreateObject PRIVATE
+  GetNumberOfFormats PRIVATE
+  GetHandlerProperty PRIVATE
+  GetHandlerProperty2 PRIVATE

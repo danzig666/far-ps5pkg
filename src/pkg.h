@@ -1,0 +1,33 @@
+// PS4 (CNT) and PS5 debug (FIH) package files, read-only.
+#pragma once
+
+#include "fs.h"
+
+namespace ps5 {
+
+bool pkg_probe(Source& s);
+
+class PkgVolume : public Volume {
+ public:
+  static std::unique_ptr<PkgVolume> open(SourcePtr src);
+  const std::vector<Entry>& entries() const override { return entries_; }
+  SourcePtr open(size_t index) override;
+  std::wstring kind() const override { return kind_; }
+  u64 phys_size() const override { return phys_; }
+  std::wstring content_id() const { return content_id_; }
+  std::wstring note() const { return note_; }
+
+ private:
+  struct Item { SourcePtr src; size_t vol_index = 0; Volume* vol = nullptr; };
+  void add(const Entry& e, Item it);
+  void add_volume(std::unique_ptr<Volume> v, const std::wstring& prefix);
+
+  SourcePtr src_;
+  std::vector<Entry> entries_;
+  std::vector<Item> items_;
+  std::vector<std::unique_ptr<Volume>> vols_;
+  std::wstring kind_, content_id_, note_;
+  u64 phys_ = 0;
+};
+
+}  // namespace ps5

@@ -1,0 +1,92 @@
+# ps5pkg.format — PS5 fake-package images for Far Manager (ArcLite) and 7-Zip
+
+A 7-Zip format plugin. Far Manager 3's bundled ArcLite loads it, so PS5 images open like ZIP/RAR:
+Enter / Ctrl+PgDn to browse, F5 to extract, F5/F6 into the panel to add, F8 to delete,
+Shift+F1 "other formats" to create new images.
+
+| Format | Extensions | Read | Write |
+|---|---|---|---|
+| UFS2 image (ShadowMountPlus `.ffpkg`, PS4 download0) | `.ffpkg` | yes | yes (newfs-style, 64 KiB blocks) |
+| exFAT image | `.exfat` | yes | yes (64 KiB clusters) |
+| PFS holding one image (MkPFS/ShadowMountPlus `.ffpfsc`) — shows the files of the inner exFAT/UFS2/PFS | `.ffpfsc` | yes | yes (PFSC zlib compressed, multithreaded) |
+| plain PFS image | `.ffpfs`, `.pfs` | yes (incl. per-file PFSC) | yes (uncompressed) |
+| PS4 fake PKG | `.pkg` | yes: metadata entries + game files | no |
+| PS5 debug/fake PKG | `.pkg` | yes: metadata entries + game files (NAPS/Kraken "nwonly", PFSC or plain inner image) | no |
+
+PS5 packages are read in place: only the NAPS spans a read touches are Kraken-decoded (in parallel for large
+reads), so a 200 GB package opens in seconds. Spans that use a KDE predictor or byte shuffling are rejected
+(none seen so far). The package metadata (param.json, icons, trophies, …) is listed under `pkg_metadata/`.
+
+## Install
+
+Requirements: Windows x64 and Far Manager 3 x64 with its bundled ArcLite plugin (tested with 3.0.6699).
+
+### From a release (recommended)
+
+1. Download `far-ps5pkg-<version>-x64.zip` from the [Releases](../../releases) page and unpack it anywhere.
+2. Close Far Manager.
+3. In PowerShell, in the unpacked folder:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1 -FarDir "C:\Program Files\Far Manager"
+   ```
+
+   Use your own Far folder (the one that contains `Far.exe`). `-FarDir` can be left out when Far is in
+   `Program Files\Far Manager` or `%FARHOME%` is set.
+4. Start Far. Enter on a `.pkg` / `.ffpkg` / `.exfat` / `.ffpfs` / `.ffpfsc` file now opens it.
+
+What `install.ps1` does:
+- copies `ps5pkg.format` to `<Far>\Plugins\ArcLite\Formats\` (ArcLite loads every `*.format` file there at startup);
+- adds `*.ffpkg,*.exfat,*.ffpfsc,*.ffpfs,*.pkg` to ArcLite's **include masks** — Enter only hands files matching
+  these masks to ArcLite. It writes them into ArcLite's settings database (needs Python; a backup
+  `*.db.bak-ps5pkg` is kept). Without Python it writes `arclite-ps5-masks.farconfig`, which you can import
+  with `Far.exe -import arclite-ps5-masks.farconfig` (from an elevated prompt if Far runs as administrator);
+- `-SevenZip` (elevated PowerShell) also copies the plugin into 7-Zip's `Formats` folder for 7-Zip File Manager;
+- `-SkipMasks` only copies the plugin.
+
+### Manual install
+
+1. Copy `ps5pkg.format` into `<Far>\Plugins\ArcLite\Formats\` (create the folder).
+2. Restart Far. Ctrl+PgDn on a file now opens it.
+3. For Enter: F9 → Options → Plugins configuration → ArcLite, and append
+   `,*.ffpkg,*.exfat,*.ffpfsc,*.ffpfs,*.pkg` to the include masks.
+
+To uninstall, delete `ps5pkg.format` from the `Formats` folder.
+
+### Build from source
+
+Needs Visual Studio 2022 (or Build Tools) with the C++ workload:
+
+```powershell
+.\build.cmd        # -> build\ps5pkg.format, build\ps5img.exe
+.\install.ps1
+```
+
+Options in ArcLite's create/update "parameters" field (or `ps5img -name=value`): `label=`, `free=<MiB spare>`,
+`inner=exfat|ufs2|pfs` (ffpfsc), `x=<zlib level>`, `mt=<threads>`, `store` (ffpfsc without compression),
+`bs=<UFS2 block size>`.
+
+## Command line: `ps5img.exe`
+
+```
+ps5img l|t <image>                  list / test
+ps5img x <image> <outdir> [path...] extract (optionally only some paths)
+ps5img c ffpkg|exfat|ffpfsc|ffpfs <image> <srcdir> [-label=X] [-free=MiB] [-inner=..] [-x=N] [-store]
+ps5img a <image> <srcdir> [destdir] add / replace
+ps5img d <image> <path>...          delete
+```
+Set `PS5IMG_DLL=<path>\ps5pkg.format` to run it through the DLL exports, as ArcLite does.
+
+## How it was checked
+- every writable format round-trips (create, add/replace, delete) through the DLL exports;
+- MkPFS (`verify`, `unpack --deep`) accepts the exFAT, `.ffpfs` and `.ffpfsc` images; MkPFS-built images read back;
+- UFS2Tool `fsck_ufs -f` passes on generated UFS2 images (single and multi cylinder group, double-indirect
+  files); UFS2Tool `makefs` images (64K/64K and 32K/4K) read back;
+- LibOrbisPkg-built PS4 fake PKGs extract byte-identical; a LibProsperoPKG debug PKG and a real 216 GB PS5
+  fpkg open; its game files extract (param.json matches the package copy, eboot.bin is a valid SELF).
+
+Not tested on a console. The PS5 package reader (`src/naps.*`, `src/kraken.*`) translates GPL-3 code from
+LibProsperoPKG (drakmor, branch `feature/full-ppr-pkg-roundtrip`, itself derived from ooz), so the plugin as a
+whole is GPL-3.0-or-later. Reference implementations (MkPFS GPL-3, UFS2Tool BSD-2, LibOrbisPkg LGPL-3,
+LibProsperoPKG GPL-3) were used as format documentation; `third_party/` holds 7-Zip interface headers (LGPL)
+and miniz (MIT).

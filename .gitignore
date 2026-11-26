@@ -1,0 +1,7 @@
+﻿build/
+ref/
+tools/dotnet/
+tools/venv/
+tools/mkpkg/
+tools/dotnet-install.ps1
+*.bak*
