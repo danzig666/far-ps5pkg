@@ -1,8 +1,13 @@
-# ps5pkg.format — PS5 fake-package images for Far Manager (ArcLite) and 7-Zip
+# far-ps5pkg — PS5 fake packages and images: Far Manager plugin + command-line tool
 
-A 7-Zip format plugin. Far Manager 3's bundled ArcLite loads it, so PS5 images open like ZIP/RAR:
-Enter / Ctrl+PgDn to browse, F5 to extract, F5/F6 into the panel to add, F8 to delete,
-Shift+F1 "other formats" to create new images.
+Two ways to use it:
+
+- **`ps5pkg.format`** — a 7-Zip format plugin. Far Manager 3's bundled ArcLite loads it, so PS5 images open
+  like ZIP/RAR: Enter / Ctrl+PgDn to browse, F5 to extract, F5/F6 into the panel to add, F8 to delete,
+  Shift+F1 "other formats" to create new images. It also works in 7-Zip File Manager.
+- **`ps5img.exe`** — a standalone command-line tool (no Far needed) to list, test, extract, create and
+  modify the same images and packages, e.g. `ps5img c game.ffpfsc PPSA01234-app\` or
+  `ps5img x game.pkg out\`. See [Command line](#command-line-ps5imgexe).
 
 | Format | Extensions | Read | Write |
 |---|---|---|---|
@@ -71,7 +76,7 @@ Options in ArcLite's create/update "parameters" field (or `ps5img -name=value`):
 ```
 ps5img l|t <image>                  list / test
 ps5img x <image> <outdir> [path...] extract (optionally only some paths)
-ps5img c ffpkg|exfat|ffpfsc|ffpfs <image> <srcdir> [-label=X] [-free=MiB] [-inner=..] [-x=N] [-store]
+ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir> [-label=X] [-free=MiB] [-inner=..] [-x=N] [-store]   (format from the extension if omitted)
 ps5img a <image> <srcdir> [destdir] add / replace
 ps5img d <image> <path>...          delete
 ```

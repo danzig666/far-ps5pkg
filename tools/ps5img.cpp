@@ -4,7 +4,7 @@
 //   ps5img l <image>                       list
 //   ps5img x <image> <outdir>              extract everything
 //   ps5img t <image>                       read every file (integrity test)
-//   ps5img c <fmt> <image> <srcdir> [-label=X] [-free=MiB] [-inner=exfat|ufs2|pfs] [-x=N] [-store]
+//   ps5img c [fmt] <image> <srcdir> [-label=X] [-free=MiB] [-inner=exfat|ufs2|pfs] [-x=N] [-store]
 //   ps5img a <image> <srcdir> [dest/]      add / replace files
 //   ps5img d <image> <path>...             delete files or directories
 //   fmt: ffpkg exfat ffpfsc ffpfs
@@ -334,7 +334,7 @@ int wmain(int argc, wchar_t** argv) {
   if (argc < 3) {
     fprintf(stderr,
             "usage:\n  ps5img l|t <image>\n  ps5img x <image> <outdir> [path...]\n"
-            "  ps5img c <ffpkg|exfat|ffpfsc|ffpfs> <image> <srcdir> [-label=X] [-free=MiB] [-inner=exfat|ufs2|pfs] "
+            "  ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir> [-label=X] [-free=MiB] [-inner=exfat|ufs2|pfs] "
             "[-x=level] [-store]\n  ps5img a <image> <srcdir> [destdir]\n  ps5img d <image> <path>...\n");
     return 2;
   }
@@ -394,15 +394,30 @@ int wmain(int argc, wchar_t** argv) {
     return cb->errors ? 1 : 0;
   }
   if (cmd == L"c") {
-    if (argc < 5) die("usage: ps5img c <fmt> <image> <srcdir>");
-    int fmt = -1;
-    for (unsigned i = 0; i < kFmtCount; i++)
-      if (_wcsicmp(argv[2], kFmtNames[i]) == 0) fmt = (int)i;
-    if (fmt < 0) die("unknown format %ls", argv[2]);
+    // ps5img c [fmt] <image> <srcdir>: without fmt the image's extension decides
+    int fmt = -1, a = 2;
+    if (argc > 2)
+      for (unsigned i = 0; i < kFmtCount; i++)
+        if (_wcsicmp(argv[2], kFmtNames[i]) == 0) fmt = (int)i;
+    if (fmt >= 0) {
+      a = 3;
+    } else if (argc > 2) {
+      std::wstring img = argv[2];
+      auto dot = img.find_last_of(L'.');
+      std::wstring ext = dot == std::wstring::npos ? L"" : img.substr(dot + 1);
+      for (unsigned i = 0; i < kFmtCount; i++)
+        if (_wcsicmp(ext.c_str(), kFmtNames[i]) == 0) fmt = (int)i;
+      if (_wcsicmp(ext.c_str(), L"pfs") == 0) fmt = kFmtPfs;
+      if (fmt < 0)
+        die("cannot tell the format from '%ls'; use .ffpkg .exfat .ffpfsc .ffpfs, or give it: ps5img c <fmt> <image> <srcdir>",
+            argv[2]);
+    }
+    if (argc < a + 2) die("usage: ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir>");
+    if (fmt == kFmtPkg) die("creating .pkg files is not supported");
     auto* cb = new UpdateCb;
     CMyComPtr<IArchiveUpdateCallback> c = cb;
-    scan_dir(argv[4], L"", cb->items);
-    return run_update(argv[3], (unsigned)fmt, nullptr, cb, parse_opts(argc, argv, 5));
+    scan_dir(argv[a + 1], L"", cb->items);
+    return run_update(argv[a], (unsigned)fmt, nullptr, cb, parse_opts(argc, argv, a + 2));
   }
   if (cmd == L"a" || cmd == L"d") {
     Opened o;
