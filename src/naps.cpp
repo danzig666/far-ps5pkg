@@ -160,7 +160,11 @@ NapsImage::NapsImage(SourcePtr stored, const Bytes& L) : stored_(std::move(store
       if (cur.shuffle != num_shuffle) throw FormatError("naps span uses byte shuffling (not supported)");
       Span s;
       s.uoff = position;
-      s.stored = (u64)tweak * kOuterBlock + (coff & 0xFFFF);
+      // The span's bytes sit at its compressed offset inside pfs_image.dat. The tweak index only numbers
+      // the XTS units for encryption; it equals coff >> 16 in a freshly built package but not after a
+      // delta remaster, so it must not be used to locate data.
+      (void)tweak;
+      s.stored = coff;
       s.clen = (u32)clen;
       s.first = cur.clen_even + 1;
       s.ulen = (u32)ulen;

@@ -74,7 +74,11 @@ For each non-continuation logical file:
    - **Compressed offset:** `(run.coffsetStart256K << 18) | c.coffset` with `tweak = run.tweakIdxStart` if the
      previous entry is a run-base. Otherwise it is `previous.offset + previous.length`, with tweak advanced by
      the number of 64 KiB blocks crossed.
-   - **Stored position** in `pfs_image.dat`: `tweak × 0x10000 + (compressedOffset & 0xFFFF)`.
+   - **Stored position** in `pfs_image.dat`: the compressed offset itself. The tweak index only numbers the
+     64 KiB XTS units. In a freshly built package it equals `compressedOffset >> 16`, but after a delta
+     remaster it does not, so `tweak × 0x10000 + (compressedOffset & 0xFFFF)` reads the wrong bytes.
+     Verified: a remastered update package extracted wrongly with the tweak formula, and byte-identical to its
+     source with the compressed offset.
    - **First-half length** (two-half spans): `clenEvenMinus1 + 1`.
 
 On the real package this produced 2,214,813 spans. The total logical size, 580,572,872,704 bytes, equals the
