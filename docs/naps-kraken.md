@@ -1,10 +1,17 @@
 # PS5 "nwonly" inner images: NAPS layout and Kraken spans
 
-Code: `src/naps.cpp` (layout + plan + random access) and `src/kraken.cpp` (decoder).
-- `naps.cpp` is a C++ translation of LibProsperoPKG's `ProsperoNapsLayout` / `ProsperoNapsImage` from the public
-  branch `feature/full-ppr-pkg-roundtrip` (GPL-3.0).
-- `kraken.cpp` is a newer, separately written decoder (GPL-2.0-or-later); see [kraken.md](kraken.md). It
-  replaced a translation of the same branch's `KrakenDecoder`, which was itself derived from ooz.
+Code: `src/naps.cpp` (layout + plan + random access) and `src/kraken.cpp` (decoder). Both are GPL-2.0-or-later.
+- **Earlier versions:** C++ translations of LibProsperoPKG's `ProsperoNapsLayout` / `ProsperoNapsImage` /
+  `KrakenDecoder` from the public branch `feature/full-ppr-pkg-roundtrip` (GPL-3.0). These notes were written
+  from them.
+- **`naps.cpp`:** rewritten from these notes.
+- **`kraken.cpp`:** written separately; see [kraken.md](kraken.md).
+- **Not clean-room:** the author of both had read parts of the earlier code.
+- **Checks:** both were checked as black boxes against the earlier versions.
+  - On GTA VI and Astro Bot, the span plans are identical in every field.
+  - Thousands of random reads (including span boundaries, holes and large parallel reads) match. The new
+    image was read from several threads at once.
+  - Kraken spans decode byte-identically.
 
 **Which code works:** LibProsperoPKG's `main` branch has an older, *modeled* NAPS parser. On a real 216 GB
 package it produced nonsense: uniformly spread "predictor" values and non-aligned file offsets. Its extractor

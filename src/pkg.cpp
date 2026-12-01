@@ -3,6 +3,8 @@
 // Lists the package's metadata entries under "pkg_metadata/" and the game files of the
 // inner PFS image at the root. Fake/debug packages use a passcode-derived EKPFS; the common
 // all-zero passcode is tried with every known key schedule.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
 #include "pkg.h"
 
 #include "crypto.h"
@@ -18,7 +20,13 @@ namespace {
 
 struct IdName { u32 id; const char* name; };
 const IdName kNames[] = {
+// The name table comes from LibOrbisPkg (LGPL-3.0); builds that must stay GPL-2.0-compatible define
+// PS5PKG_NO_ENTRY_NAMES and get "entry_XXXX.bin" names for unnamed metadata entries instead.
+#ifndef PS5PKG_NO_ENTRY_NAMES
 #include "pkg_names.inc"
+#else
+    {0, ""},
+#endif
 };
 
 const char* kMetaDir = "pkg_metadata";
@@ -353,6 +361,8 @@ std::unique_ptr<PkgVolume> PkgVolume::open(SourcePtr src) {
             v->vols_.push_back(std::move(outer));
             v->add_volume(std::move(inner), L"");
             v->naps_ = img;
+            v->naps_stored_ = raw;
+            v->naps_layout_ = ls;
             listed = true;
           } catch (const FormatError& e) {
             v->note_ = outer_desc + L"\ninner image (NAPS) could not be opened: " + utf8_to_wide(e.what()) +

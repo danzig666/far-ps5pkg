@@ -1,10 +1,9 @@
 // PS5 "nwonly" inner image: pfs_image.dat stored as NAPS spans (Kraken or raw), described by
 // naps_pkg_layout.dat. NapsImage exposes the decoded logical image as a random-access Source,
-// decoding only the spans a read touches.
+// decoding only the spans a read touches. Safe for concurrent reads.
 //
-// SPDX-License-Identifier: GPL-3.0-or-later
-// Layout parsing and span planning follow LibProsperoPkg's ProsperoNapsLayout / ProsperoNapsImage
-// (drakmor/LibProsperoPKG, branch feature/full-ppr-pkg-roundtrip).
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Written from the format notes in docs/naps-kraken.md.
 #pragma once
 
 #include "source.h"
@@ -40,18 +39,21 @@ class NapsImage : public Source {
   static bool kraken_params(const Span& s, int& flags, int& first);
 
  private:
-  void decode(const Span& s, u8* out);
-  const Bytes* get(size_t span_index);
-  void prefetch(u64 off, size_t n);
+  using Block = std::shared_ptr<const Bytes>;
+  void plan(const Bytes& layout);
+  Bytes decode(const Span& s) const;
+  Block cached(size_t i);
+  void remember(size_t i, Block b);
+  void decode_many(const std::vector<size_t>& todo);
 
   SourcePtr stored_;
   std::vector<Span> spans_;
   std::vector<u64> file_offs_;
   u64 size_ = 0;
-  // LRU cache of decoded spans
+  // LRU cache of decoded spans; decoding itself runs outside the lock
   std::mutex mu_;
-  std::list<std::pair<size_t, Bytes>> lru_;
-  std::unordered_map<size_t, std::list<std::pair<size_t, Bytes>>::iterator> map_;
+  std::list<std::pair<size_t, Block>> lru_;
+  std::unordered_map<size_t, std::list<std::pair<size_t, Block>>::iterator> map_;
   size_t cache_max_ = 64;
 };
 

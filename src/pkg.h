@@ -1,4 +1,6 @@
 // PS4 (CNT) and PS5 debug (FIH) package files, read-only.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
 #include "fs.h"
@@ -20,6 +22,9 @@ class PkgVolume : public Volume {
   std::wstring note() const { return note_; }
   // The NAPS image behind a PS5 "nwonly" package (null for other layouts).
   std::shared_ptr<NapsImage> naps() const { return naps_; }
+  // For testing: its inputs, the stored pfs_image.dat and naps_pkg_layout.dat.
+  SourcePtr naps_stored() const { return naps_stored_; }
+  SourcePtr naps_layout() const { return naps_layout_; }
 
  private:
   struct Item { SourcePtr src; size_t vol_index = 0; Volume* vol = nullptr; };
@@ -31,6 +36,7 @@ class PkgVolume : public Volume {
   std::vector<Item> items_;
   std::vector<std::unique_ptr<Volume>> vols_;
   std::shared_ptr<NapsImage> naps_;
+  SourcePtr naps_stored_, naps_layout_;
   std::wstring kind_, content_id_, note_;
   u64 phys_ = 0;
 };
