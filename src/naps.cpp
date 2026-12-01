@@ -183,23 +183,29 @@ NapsImage::NapsImage(SourcePtr stored, const Bytes& L) : stored_(std::move(store
   std::sort(spans_.begin(), spans_.end(), [](const Span& a, const Span& b) { return a.uoff < b.uoff; });
 }
 
-void NapsImage::decode(const Span& s, u8* out) {
-  require(s.stored + s.clen <= stored_->size(), "naps span lies outside pfs_image.dat");
+bool NapsImage::kraken_params(const Span& s, int& flags, int& first) {
   // deduplicated zero/hole span: the stored bytes are a token, not data
   bool complete = s.odd == 1 && s.clen == 0x10 && s.ulen > 0x10;
   bool even_only = s.odd == 0 && s.clen == 0x8 && s.ulen > 0x8 && s.ulen <= 0x20000;
-  if ((complete || even_only) && s.first == 8 && s.even == 1) {
-    memset(out, 0, s.ulen);
+  if ((complete || even_only) && s.first == 8 && s.even == 1) return false;
+  if (s.clen == s.ulen) return false;
+  flags = ((s.even & 4) ? 0x02 : 0) | ((s.even & 2) ? 0x01 : 0) | ((s.odd & 4) ? 0x20 : 0) |
+          ((s.odd & 2) ? 0x10 : 0);
+  first = s.ulen > 0x20000 ? (int)s.first : 0;
+  return true;
+}
+
+void NapsImage::decode(const Span& s, u8* out) {
+  require(s.stored + s.clen <= stored_->size(), "naps span lies outside pfs_image.dat");
+  int flags = 0, first = 0;
+  if (!kraken_params(s, flags, first)) {
+    if (s.clen == s.ulen)
+      stored_->read(s.stored, out, s.ulen);
+    else
+      memset(out, 0, s.ulen);
     return;
   }
-  Bytes payload = stored_->read_vec(s.stored, s.clen);
-  if (s.clen == s.ulen) {
-    memcpy(out, payload.data(), s.ulen);
-    return;
-  }
-  int flags = ((s.even & 4) ? 0x02 : 0) | ((s.even & 2) ? 0x01 : 0) | ((s.odd & 4) ? 0x20 : 0) |
-              ((s.odd & 2) ? 0x10 : 0);
-  int first = s.ulen > 0x20000 ? (int)s.first : 0;
+  Bytes payload = read_stored(s);
   KrakenStatus st = kraken_decode_block(payload.data(), payload.size(), flags, first, out, s.ulen);
   if (st != KrakenStatus::Success)
     throw FormatError(st == KrakenStatus::UnsupportedEntropy ? "Kraken block uses an unsupported entropy coder"

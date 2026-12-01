@@ -1,7 +1,10 @@
 // Kraken (Oodle newLZ) decoder for PS5 NAPS spans.
-// C++ translation of LibProsperoPkg's KrakenDecoder (GPL-3.0-or-later), itself an index-based
-// translation of the ooz decompressor. Supports raw and Huffman entropy arrays, both literal
-// models, and the two-half (2 x 128 KiB) NAPS span framing.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+// A new implementation (see kraken.cpp and docs/kraken.md). Supports stored and Huffman entropy
+// arrays, both literal models, the trailing long-length substream and the two-half (2 x 128 KiB)
+// NAPS span framing. tANS, RLE and multi-part arrays and scaled offsets are implemented but
+// refused unless KRAKEN_UNTESTED_PATHS is defined, because no real data exercised them.
 #pragma once
 
 #include <cstddef>

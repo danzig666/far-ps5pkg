@@ -352,6 +352,7 @@ std::unique_ptr<PkgVolume> PkgVolume::open(SourcePtr src) {
                        std::to_wstring(img->span_count()) + L" spans, Kraken)";
             v->vols_.push_back(std::move(outer));
             v->add_volume(std::move(inner), L"");
+            v->naps_ = img;
             listed = true;
           } catch (const FormatError& e) {
             v->note_ = outer_desc + L"\ninner image (NAPS) could not be opened: " + utf8_to_wide(e.what()) +

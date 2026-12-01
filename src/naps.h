@@ -25,7 +25,6 @@ class NapsImage : public Source {
   const std::vector<u64>& file_offsets() const { return file_offs_; }
   size_t span_count() const { return spans_.size(); }
 
- private:
   struct Span {
     u64 uoff;      // logical offset
     u64 stored;    // offset in pfs_image.dat
@@ -34,6 +33,13 @@ class NapsImage : public Source {
     u32 ulen;      // logical length (<= 256 KiB)
     u8 even, odd;  // NAPS half modes
   };
+  // For testing: the spans (sorted by logical offset), their stored bytes, and the Kraken
+  // parameters of a span (false for zero-filled and stored spans, which need no decoder).
+  const std::vector<Span>& spans() const { return spans_; }
+  Bytes read_stored(const Span& s) const { return stored_->read_vec(s.stored, s.clen); }
+  static bool kraken_params(const Span& s, int& flags, int& first);
+
+ private:
   void decode(const Span& s, u8* out);
   const Bytes* get(size_t span_index);
   void prefetch(u64 off, size_t n);

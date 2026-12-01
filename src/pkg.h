@@ -5,6 +5,8 @@
 
 namespace ps5 {
 
+class NapsImage;
+
 bool pkg_probe(Source& s);
 
 class PkgVolume : public Volume {
@@ -16,6 +18,8 @@ class PkgVolume : public Volume {
   u64 phys_size() const override { return phys_; }
   std::wstring content_id() const { return content_id_; }
   std::wstring note() const { return note_; }
+  // The NAPS image behind a PS5 "nwonly" package (null for other layouts).
+  std::shared_ptr<NapsImage> naps() const { return naps_; }
 
  private:
   struct Item { SourcePtr src; size_t vol_index = 0; Volume* vol = nullptr; };
@@ -26,6 +30,7 @@ class PkgVolume : public Volume {
   std::vector<Entry> entries_;
   std::vector<Item> items_;
   std::vector<std::unique_ptr<Volume>> vols_;
+  std::shared_ptr<NapsImage> naps_;
   std::wstring kind_, content_id_, note_;
   u64 phys_ = 0;
 };

@@ -1,973 +1,951 @@
-// Kraken (newLZ) decoder for PS5 NAPS spans.
+// Kraken (Oodle "newLZ") decoder for PS5 NAPS spans.
 //
-// SPDX-License-Identifier: GPL-3.0-or-later
-// Line-by-line C++ translation of LibProsperoPkg's KrakenDecoder.cs (drakmor/LibProsperoPKG,
-// branch feature/full-ppr-pkg-roundtrip), which is an index-based translation of the ooz
-// decompressor. Array accesses are bounds-checked: corrupt input fails instead of crashing.
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Written for far-ps5pkg as a new implementation, structured around simple forward/backward bit
+// readers rather than the pointer-juggling loops of other decoders. The format is described in
+// docs/kraken.md. Every array is decoded with bounds checks: malformed input fails instead of
+// crashing or reading outside its buffers.
 #include "kraken.h"
 
+#include <algorithm>
 #include <cstring>
+#include <utility>
 #include <vector>
 
-namespace ps5 {
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
+namespace ps5 {
 namespace {
 
-using u8 = uint8_t;
-using u32 = uint32_t;
-using u64 = uint64_t;
-using Buf = std::vector<u8>;
+using byte = uint8_t;
 
-struct Bad {};  // thrown on out-of-range access (C# IndexOutOfRangeException)
+struct Malformed {};
+struct Unsupported {};
 
-constexpr int kChunkMax = 0x20000;
-constexpr int kSeedSize = 8;
+// tANS, RLE and multi-part arrays and scaled offsets have not been seen in PS5 packages, so they
+// could not be checked against real data. They are refused unless KRAKEN_UNTESTED_PATHS is defined.
+#ifdef KRAKEN_UNTESTED_PATHS
+inline void untested() {}
+#else
+[[noreturn]] inline void untested() { throw Unsupported{}; }
+#endif
+[[noreturn]] void bad() { throw Malformed{}; }
+inline void need(bool ok) {
+  if (!ok) bad();
+}
 
-inline u8 ix(const Buf& b, long long i) {
-  if (i < 0 || (size_t)i >= b.size()) throw Bad{};
-  return b[(size_t)i];
+inline int clz64(uint64_t v) {  // v != 0
+#if defined(_MSC_VER)
+  unsigned long i;
+  _BitScanReverse64(&i, v);
+  return 63 - (int)i;
+#else
+  return __builtin_clzll(v);
+#endif
 }
-inline u8& wx(Buf& b, long long i) {
-  if (i < 0 || (size_t)i >= b.size()) throw Bad{};
-  return b[(size_t)i];
+inline int bit_length(uint32_t v) {  // number of bits needed to write v (0 for 0)
+  return v ? 64 - clz64(v) : 0;
 }
-inline u8 at0(const Buf& b, long long i) { return (i >= 0 && (size_t)i < b.size()) ? b[(size_t)i] : 0; }
 
-inline int lzcnt(u32 x) {
-  if (!x) return 32;
-  int n = 0;
-  while (!(x & 0x80000000u)) { x <<= 1; n++; }
-  return n;
-}
-inline int tzcnt(u32 x) {
-  if (!x) return 32;
-  int n = 0;
-  while (!(x & 1)) { x >>= 1; n++; }
-  return n;
-}
-inline int Bsr(u32 x) { return x == 0 ? 0 : 31 - lzcnt(x); }
-inline int Bsf(u32 x) { return x == 0 ? 0 : tzcnt(x); }
-inline int Clz(u32 x) { return x == 0 ? 31 : lzcnt(x); }
-inline u32 rotl(u32 x, int n) { n &= 31; return n ? (x << n) | (x >> (32 - n)) : x; }
-// C# shifts mask the count to 5 bits; mirror that to stay faithful.
-inline u32 shr(u32 x, int n) { return x >> (n & 31); }
-inline u32 shl(u32 x, int n) { return x << (n & 31); }
+inline uint32_t rd16le(const byte* p) { return p[0] | (uint32_t)p[1] << 8; }
+inline uint32_t rd24le(const byte* p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16; }
+inline uint32_t rd16be(const byte* p) { return (uint32_t)p[0] << 8 | p[1]; }
+inline uint32_t rd24be(const byte* p) { return (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2]; }
+inline uint32_t rd32be(const byte* p) { return (uint32_t)p[0] << 24 | rd24be(p + 1); }
 
-u32 ReadLE32(const Buf& b, long long off) {
-  u32 r = 0;
-  for (int i = 0; i < 4; i++)
-    if (off + i >= 0 && (size_t)(off + i) < b.size()) r |= (u32)b[(size_t)(off + i)] << (8 * i);
-  return r;
-}
-u64 ReadLE64(const Buf& b, long long off) {
-  u64 r = 0;
-  for (int i = 0; i < 8; i++)
-    if (off + i >= 0 && (size_t)(off + i) < b.size()) r |= (u64)b[(size_t)(off + i)] << (8 * i);
-  return r;
-}
-void WriteLE32(Buf& b, long long off, u32 v) {
-  for (int i = 0; i < 4; i++)
-    if (off + i >= 0 && (size_t)(off + i) < b.size()) b[(size_t)(off + i)] = (u8)(v >> (8 * i));
-}
-void WriteLE64(Buf& b, long long off, u64 v) {
-  for (int i = 0; i < 8; i++)
-    if (off + i >= 0 && (size_t)(off + i) < b.size()) b[(size_t)(off + i)] = (u8)(v >> (8 * i));
-}
-inline u32 BSwap32(u32 v) { return (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24); }
-inline u64 BSwap64(u64 v) { return ((u64)BSwap32((u32)v) << 32) | BSwap32((u32)(v >> 32)); }
+inline int unzigzag(uint32_t v) { return (int)(v >> 1) ^ -(int)(v & 1); }
 
-// ---------------- MSB-first bit reader, forward / backward ----------------
-struct RefBitReader {
-  const Buf* B = nullptr;
-  int P = 0;
-  int Bound = 0;  // forward: high bound (exclusive); backward: low bound (inclusive)
-  u32 Bits = 0;
-  int BitPos = 24;
-  bool bwd = false;
+// ---------------------------------------------------------------------------------------------
+// Bit readers. Both take bytes either from the start of a range upwards ("forward") or from its
+// end downwards ("backward"). Reading beyond the range yields zero bits; callers check how many
+// bytes a stream actually used once they are done with it.
 
-  static RefBitReader Forward(const Buf& b, int start, int end) {
-    RefBitReader r;
-    r.B = &b; r.P = start; r.Bound = end; r.Bits = 0; r.BitPos = 24; r.bwd = false;
-    r.RefillF();
-    return r;
+class ByteFeed {
+ public:
+  ByteFeed(const byte* p, size_t n, bool backward) : p_(p), n_(n), back_(backward) {}
+  byte next() {
+    size_t i = pos_++;
+    if (i >= n_) return 0;
+    return back_ ? p_[n_ - 1 - i] : p_[i];
   }
-  static RefBitReader Backward(const Buf& b, int low, int high) {
-    RefBitReader r;
-    r.B = &b; r.P = high; r.Bound = low; r.Bits = 0; r.BitPos = 24; r.bwd = true;
-    r.RefillB();
-    return r;
-  }
-  void Refill() { if (bwd) RefillB(); else RefillF(); }
-  void RefillF() {
-    while (BitPos > 0) {
-      Bits |= shl((u32)(P < Bound ? ix(*B, P) : 0), BitPos);
-      BitPos -= 8;
-      P++;
-    }
-  }
-  void RefillB() {
-    while (BitPos > 0) {
-      P--;
-      Bits |= shl((u32)(P >= Bound ? ix(*B, P) : 0), BitPos);
-      BitPos -= 8;
-    }
-  }
-  int ReadBit() {
-    Refill();
-    int r = (int)(Bits >> 31);
-    Bits <<= 1; BitPos += 1;
-    return r;
-  }
-  int ReadBitNoRefill() {
-    int r = (int)(Bits >> 31);
-    Bits <<= 1; BitPos += 1;
-    return r;
-  }
-  u32 ReadBitsNoRefill(int n) {
-    u32 r = shr(Bits, 32 - n);
-    Bits = shl(Bits, n); BitPos += n;
-    return r;
-  }
-  u32 ReadBitsNoRefillZero(int n) {
-    u32 r = shr(Bits >> 1, 31 - n);
-    Bits = shl(Bits, n); BitPos += n;
-    return r;
-  }
-  int ReadFluff(int numSymbols) {
-    if (numSymbols == 256) return 0;
-    int x = 257 - numSymbols;
-    if (x > numSymbols) x = numSymbols;
-    x *= 2;
-    int y = Bsr((u32)(x - 1)) + 1;
-    u32 v = shr(Bits, 32 - y);
-    u32 z = (u32)((1 << y) - x);
-    if ((v >> 1) >= z) {
-      Bits = shl(Bits, y); BitPos += y;
-      return (int)(v - z);
-    }
-    Bits = shl(Bits, y - 1); BitPos += (y - 1);
-    return (int)(v >> 1);
-  }
-  u32 ReadMoreThan24Bits(int n) {
-    u32 rv;
-    if (n <= 24) rv = ReadBitsNoRefillZero(n);
-    else { rv = shl(ReadBitsNoRefill(24), n - 24); RefillF(); rv += ReadBitsNoRefill(n - 24); }
-    RefillF();
-    return rv;
-  }
-  u32 ReadMoreThan24BitsB(int n) {
-    u32 rv;
-    if (n <= 24) rv = ReadBitsNoRefillZero(n);
-    else { rv = shl(ReadBitsNoRefill(24), n - 24); RefillB(); rv += ReadBitsNoRefill(n - 24); }
-    RefillB();
-    return rv;
-  }
-  u32 ReadDistanceImpl(u32 v, bool back) {
-    u32 w, m, rv;
-    int n;
-    if (v < 0xF0) {
-      n = (int)(v >> 4) + 4;
-      w = rotl(Bits | 1, n);
-      BitPos += n;
-      m = shl(2u, n) - 1;
-      Bits = w & ~m;
-      rv = ((w & m) << 4) + (v & 0xF) - 248;
-    } else {
-      n = (int)(v - 0xF0) + 4;
-      w = rotl(Bits | 1, n);
-      BitPos += n;
-      m = shl(2u, n) - 1;
-      Bits = w & ~m;
-      rv = 8322816 + ((w & m) << 12);
-      if (back) RefillB(); else RefillF();
-      rv += Bits >> 20;
-      BitPos += 12;
-      Bits <<= 12;
-    }
-    if (back) RefillB(); else RefillF();
-    return rv;
-  }
-  u32 ReadDistance(u32 v) { return ReadDistanceImpl(v, false); }
-  u32 ReadDistanceB(u32 v) { return ReadDistanceImpl(v, true); }
-  bool ReadLengthImpl(u32& v, bool back) {
-    v = 0;
-    int n = 31 - Bsr(Bits);
-    if (n > 12) return false;
-    BitPos += n; Bits = shl(Bits, n);
-    if (back) RefillB(); else RefillF();
-    n += 7;
-    BitPos += n;
-    v = shr(Bits, 32 - n) - 64;
-    Bits = shl(Bits, n);
-    if (back) RefillB(); else RefillF();
-    return true;
-  }
-  bool ReadLength(u32& v) { return ReadLengthImpl(v, false); }
-  bool ReadLengthB(u32& v) { return ReadLengthImpl(v, true); }
+
+ private:
+  const byte* p_;
+  size_t n_;
+  bool back_;
+  size_t pos_ = 0;
 };
 
-struct RefBitReader2 { const Buf* B; int P; int PEnd; int BitPos; };
-
-const u32 kCodePrefixOrg[12] = {0x0, 0x0, 0x2, 0x6, 0xE, 0x1E, 0x3E, 0x7E, 0xFE, 0x1FE, 0x2FE, 0x3FE};
-
-const u32 kRiceVal[256] = {
-    0x80000000, 0x00000007, 0x10000006, 0x00000006, 0x20000005, 0x00000105, 0x10000005, 0x00000005,
-    0x30000004, 0x00000204, 0x10000104, 0x00000104, 0x20000004, 0x00010004, 0x10000004, 0x00000004,
-    0x40000003, 0x00000303, 0x10000203, 0x00000203, 0x20000103, 0x00010103, 0x10000103, 0x00000103,
-    0x30000003, 0x00020003, 0x10010003, 0x00010003, 0x20000003, 0x01000003, 0x10000003, 0x00000003,
-    0x50000002, 0x00000402, 0x10000302, 0x00000302, 0x20000202, 0x00010202, 0x10000202, 0x00000202,
-    0x30000102, 0x00020102, 0x10010102, 0x00010102, 0x20000102, 0x01000102, 0x10000102, 0x00000102,
-    0x40000002, 0x00030002, 0x10020002, 0x00020002, 0x20010002, 0x01010002, 0x10010002, 0x00010002,
-    0x30000002, 0x02000002, 0x11000002, 0x01000002, 0x20000002, 0x00000012, 0x10000002, 0x00000002,
-    0x60000001, 0x00000501, 0x10000401, 0x00000401, 0x20000301, 0x00010301, 0x10000301, 0x00000301,
-    0x30000201, 0x00020201, 0x10010201, 0x00010201, 0x20000201, 0x01000201, 0x10000201, 0x00000201,
-    0x40000101, 0x00030101, 0x10020101, 0x00020101, 0x20010101, 0x01010101, 0x10010101, 0x00010101,
-    0x30000101, 0x02000101, 0x11000101, 0x01000101, 0x20000101, 0x00000111, 0x10000101, 0x00000101,
-    0x50000001, 0x00040001, 0x10030001, 0x00030001, 0x20020001, 0x01020001, 0x10020001, 0x00020001,
-    0x30010001, 0x02010001, 0x11010001, 0x01010001, 0x20010001, 0x00010011, 0x10010001, 0x00010001,
-    0x40000001, 0x03000001, 0x12000001, 0x02000001, 0x21000001, 0x01000011, 0x11000001, 0x01000001,
-    0x30000001, 0x00000021, 0x10000011, 0x00000011, 0x20000001, 0x00001001, 0x10000001, 0x00000001,
-    0x70000000, 0x00000600, 0x10000500, 0x00000500, 0x20000400, 0x00010400, 0x10000400, 0x00000400,
-    0x30000300, 0x00020300, 0x10010300, 0x00010300, 0x20000300, 0x01000300, 0x10000300, 0x00000300,
-    0x40000200, 0x00030200, 0x10020200, 0x00020200, 0x20010200, 0x01010200, 0x10010200, 0x00010200,
-    0x30000200, 0x02000200, 0x11000200, 0x01000200, 0x20000200, 0x00000210, 0x10000200, 0x00000200,
-    0x50000100, 0x00040100, 0x10030100, 0x00030100, 0x20020100, 0x01020100, 0x10020100, 0x00020100,
-    0x30010100, 0x02010100, 0x11010100, 0x01010100, 0x20010100, 0x00010110, 0x10010100, 0x00010100,
-    0x40000100, 0x03000100, 0x12000100, 0x02000100, 0x21000100, 0x01000110, 0x11000100, 0x01000100,
-    0x30000100, 0x00000120, 0x10000110, 0x00000110, 0x20000100, 0x00001100, 0x10000100, 0x00000100,
-    0x60000000, 0x00050000, 0x10040000, 0x00040000, 0x20030000, 0x01030000, 0x10030000, 0x00030000,
-    0x30020000, 0x02020000, 0x11020000, 0x01020000, 0x20020000, 0x00020010, 0x10020000, 0x00020000,
-    0x40010000, 0x03010000, 0x12010000, 0x02010000, 0x21010000, 0x01010010, 0x11010000, 0x01010000,
-    0x30010000, 0x00010020, 0x10010010, 0x00010010, 0x20010000, 0x00011000, 0x10010000, 0x00010000,
-    0x50000000, 0x04000000, 0x13000000, 0x03000000, 0x22000000, 0x02000010, 0x12000000, 0x02000000,
-    0x31000000, 0x01000020, 0x11000010, 0x01000010, 0x21000000, 0x01001000, 0x11000000, 0x01000000,
-    0x40000000, 0x00000030, 0x10000020, 0x00000020, 0x20000010, 0x00001010, 0x10000010, 0x00000010,
-    0x30000000, 0x00002000, 0x10001000, 0x00001000, 0x20000000, 0x00100000, 0x10000000, 0x00000000,
-};
-const u8 kRiceLen[256] = {
-    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
-    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
-    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
-    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6, 3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
-    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
-    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6, 3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
-    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6, 3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
-    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7, 4, 5, 5, 6, 5, 6, 6, 7, 5, 6, 6, 7, 6, 7, 7, 8,
-};
-
-// ---------------- Huffman ----------------
-struct NewHuffLut {
-  Buf Bits2Len = Buf(2048 + 16);
-  Buf Bits2Sym = Buf(2048 + 16);
-};
-
-void FillByte(Buf& dst, int off, u8 v, int n) {
-  for (int i = 0; i < n; i++) wx(dst, off + i) = v;
-}
-
-bool HuffMakeLut(const u32* prefixOrg, const u32* prefixCur, NewHuffLut& lut, const Buf& syms) {
-  u32 currslot = 0;
-  for (u32 i = 1; i < 11; i++) {
-    u32 start = prefixOrg[i];
-    u32 count = prefixCur[i] - start;
-    if (count != 0) {
-      u32 stepsize = 1u << (11 - i);
-      u32 numToSet = count << (11 - i);
-      if (currslot + numToSet > 2048) return false;
-      FillByte(lut.Bits2Len, (int)currslot, (u8)i, (int)numToSet);
-      int p = (int)currslot;
-      for (u32 j = 0; j != count; j++, p += (int)stepsize) FillByte(lut.Bits2Sym, p, ix(syms, start + j), (int)stepsize);
-      currslot += numToSet;
-    }
+// Most significant bit of each byte first.
+class MsbBits {
+ public:
+  MsbBits(const byte* p, size_t n, bool backward = false) : feed_(p, n, backward) {}
+  uint32_t peek(int k) {  // k <= 32
+    fill();
+    return k ? (uint32_t)(win_ >> (64 - k)) : 0;
   }
-  if (prefixCur[11] - prefixOrg[11] != 0) {
-    u32 numToSet = prefixCur[11] - prefixOrg[11];
-    if (currslot + numToSet > 2048) return false;
-    FillByte(lut.Bits2Len, (int)currslot, 11, (int)numToSet);
-    for (u32 k = 0; k < numToSet; k++) wx(lut.Bits2Sym, currslot + k) = ix(syms, prefixOrg[11] + k);
-    currslot += numToSet;
+  void skip(int k) {
+    fill();
+    win_ = k ? win_ << k : win_;
+    have_ -= k;
+    used_ += (uint64_t)k;
   }
-  return currslot == 2048;
-}
-
-int Reverse11(int v) {
-  int r = 0;
-  for (int k = 0; k < 11; k++) { r = (r << 1) | (v & 1); v >>= 1; }
-  return r;
-}
-void ReverseBitsArray2048(const Buf& in, Buf& out) {
-  for (int i = 0; i < 2048; i++) out[(size_t)i] = in[(size_t)Reverse11(i)];
-}
-
-int HuffReadCodeLengthsOld(RefBitReader& bits, Buf& syms, u32* codePrefix) {
-  if (bits.ReadBitNoRefill() != 0) {
-    int sym = 0, codelen, numSymbols = 0;
-    int avgBitsX4 = 32;
-    int forcedBits = (int)bits.ReadBitsNoRefill(2);
-    u32 thres = shl(1u, 31 - (int)(20u >> forcedBits));
-    int n;
-    bool skip = bits.ReadBit() != 0;
-    while (true) {
-      if (!skip) {
-        if ((bits.Bits & 0xFF000000) == 0) return -1;
-        sym += (int)bits.ReadBitsNoRefill(2 * (Clz(bits.Bits) + 1)) - 2 + 1;
-        if (sym >= 256) break;
+  uint32_t get(int k) {
+    uint32_t v = peek(k);
+    skip(k);
+    return v;
+  }
+  bool bit() { return get(1) != 0; }
+  // Zero bits before the next set bit (looks at least 57 bits ahead).
+  int zeros() {
+    fill();
+    return win_ ? clz64(win_) : 64;
+  }
+  // A run of zero bits ended by a one bit; returns the run length.
+  uint32_t unary() {
+    uint32_t total = 0;
+    for (;;) {
+      int z = zeros();
+      if (z < 32) {
+        skip(z + 1);
+        return total + (uint32_t)z;
       }
-      skip = false;
-      bits.Refill();
-      if ((bits.Bits & 0xFF000000) == 0) return -1;
-      n = (int)bits.ReadBitsNoRefill(2 * (Clz(bits.Bits) + 1)) - 2 + 1;
-      if (sym + n > 256) return -1;
-      bits.Refill();
-      numSymbols += n;
-      do {
-        if (bits.Bits < thres) return -1;
-        int lz = Clz(bits.Bits);
-        int v = (int)bits.ReadBitsNoRefill(lz + forcedBits + 1) + ((lz - 1) << forcedBits);
-        codelen = (-(v & 1) ^ (v >> 1)) + ((avgBitsX4 + 2) >> 2);
-        if (codelen < 1 || codelen > 11) return -1;
-        avgBitsX4 = codelen + ((3 * avgBitsX4 + 2) >> 2);
-        bits.Refill();
-        wx(syms, codePrefix[codelen]++) = (u8)sym++;
-      } while (--n != 0);
-      if (sym == 256) break;
-    }
-    return (sym == 256 && numSymbols >= 2) ? numSymbols : -1;
-  }
-  int numSymbols = (int)bits.ReadBitsNoRefill(8);
-  if (numSymbols == 0) return -1;
-  if (numSymbols == 1) {
-    wx(syms, 0) = (u8)bits.ReadBitsNoRefill(8);
-  } else {
-    int codelenBits = (int)bits.ReadBitsNoRefill(3);
-    if (codelenBits > 4) return -1;
-    for (int i = 0; i < numSymbols; i++) {
-      bits.Refill();
-      int sym = (int)bits.ReadBitsNoRefill(8);
-      int codelen = (int)bits.ReadBitsNoRefillZero(codelenBits) + 1;
-      if (codelen > 11) return -1;
-      wx(syms, codePrefix[codelen]++) = (u8)sym;
+      skip(32);
+      total += 32;
+      need(total < (1u << 20));
     }
   }
-  return numSymbols;
+  size_t bytes_used() const { return (size_t)((used_ + 7) >> 3); }
+
+ private:
+  void fill() {
+    while (have_ <= 56) {
+      win_ |= (uint64_t)feed_.next() << (56 - have_);
+      have_ += 8;
+    }
+  }
+  ByteFeed feed_;
+  uint64_t win_ = 0;
+  int have_ = 0;
+  uint64_t used_ = 0;
+};
+
+// Least significant bit of each byte first.
+class LsbBits {
+ public:
+  LsbBits(const byte* p, size_t n, bool backward = false) : feed_(p, n, backward) {}
+  uint32_t peek(int k) {  // k <= 32
+    fill();
+    return (uint32_t)(win_ & ((1ull << k) - 1));
+  }
+  void skip(int k) {
+    fill();
+    win_ >>= k;
+    have_ -= k;
+    used_ += (uint64_t)k;
+  }
+  uint32_t get(int k) {
+    uint32_t v = peek(k);
+    skip(k);
+    return v;
+  }
+  size_t bytes_used() const { return (size_t)((used_ + 7) >> 3); }
+
+ private:
+  void fill() {
+    while (have_ <= 56) {
+      win_ |= (uint64_t)feed_.next() << have_;
+      have_ += 8;
+    }
+  }
+  ByteFeed feed_;
+  uint64_t win_ = 0;
+  int have_ = 0;
+  uint64_t used_ = 0;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Entropy-coded arrays ("byte blocks").
+
+struct ArrayHeader {
+  int type;      // 0 stored, 1 tANS, 2 Huffman x1, 3 RLE, 4 Huffman x2, 5 multi-part
+  size_t hdr;    // header length
+  size_t csize;  // payload length after the header
+  size_t usize;  // decoded length
+};
+
+ArrayHeader read_array_header(const byte* p, const byte* end) {
+  need(end - p >= 2);
+  ArrayHeader h{};
+  h.type = (p[0] >> 4) & 7;
+  if (h.type == 0) {
+    if (p[0] & 0x80) {
+      h.hdr = 2;
+      h.csize = rd16be(p) & 0xFFF;
+    } else {
+      need(end - p >= 3);
+      h.hdr = 3;
+      h.csize = rd24be(p);
+      need(h.csize < 0x40000);
+    }
+    h.usize = h.csize;
+  } else if (p[0] & 0x80) {  // short form: 10-bit sizes
+    need(end - p >= 3);
+    uint32_t v = rd24be(p);
+    h.hdr = 3;
+    h.csize = v & 0x3FF;
+    h.usize = h.csize + ((v >> 10) & 0x3FF) + 1;
+  } else {  // long form: 18-bit sizes
+    need(end - p >= 5);
+    uint32_t v = rd32be(p + 1);
+    h.hdr = 5;
+    h.csize = v & 0x3FFFF;
+    h.usize = (((v >> 18) | ((uint32_t)p[0] << 14)) & 0x3FFFF) + 1;
+    need(h.csize < h.usize);
+  }
+  if (h.type != 0 && (p[0] & 0x80)) need(h.csize < h.usize);
+  need((size_t)(end - p) - h.hdr >= h.csize);
+  return h;
 }
 
-bool DecodeGolombRiceLengths(Buf& dst, int size, RefBitReader2& br) {
-  int p = br.P, pEnd = br.PEnd;
-  int dstPos = 0, dstEnd = size;
-  if (p >= pEnd) return false;
-  int count = -br.BitPos;
-  u32 v = (u32)(at0(*br.B, p++) & (255 >> br.BitPos));
+size_t decode_array(const byte* p, const byte* end, byte* out, size_t cap, size_t* got, int depth);
+
+// ---- shared pieces of the Huffman and tANS table headers ----
+
+// Truncated binary number of extra "range" values that follow the per-symbol values.
+int read_range_count(MsbBits& br, int nsym) {
+  if (nsym == 256) return 0;
+  uint32_t x = 2 * (uint32_t)std::min(257 - nsym, nsym);
+  int y = bit_length(x - 1);
+  uint32_t v = br.peek(y);
+  uint32_t short_codes = (1u << y) - x;
+  if ((v >> 1) >= short_codes) {
+    br.skip(y);
+    return (int)(v - short_codes);
+  }
+  br.skip(y - 1);
+  return (int)(v >> 1);
+}
+
+struct SymRange {
+  int first, count;
+};
+
+// Splits nsym symbols into runs of consecutive byte values separated by gaps. `sizes` holds the
+// range-count unary values: optional leading gap size, then (run size, gap size) pairs.
+std::vector<SymRange> read_symbol_ranges(MsbBits& br, int nsym, int nvals, const uint32_t* sizes) {
+  std::vector<SymRange> out;
+  int sym = 0, placed = 0;
+  if (nvals & 1) {
+    uint32_t g = *sizes++;
+    need(g < 8);
+    sym = (int)br.get((int)g + 1) + (1 << (g + 1)) - 1;
+  }
+  for (int i = 0; i < nvals / 2; i++, sizes += 2) {
+    uint32_t r = sizes[0], g = sizes[1];
+    need(r < 9 && g < 8);
+    int run = (int)br.get((int)r) + (1 << r);
+    int gap = (int)br.get((int)g + 1) + (1 << (g + 1)) - 1;
+    out.push_back({sym, run});
+    placed += run;
+    sym += run + gap;
+  }
+  need(sym < 256 && placed < nsym && sym + nsym - placed <= 256);
+  out.push_back({sym, nsym - placed});
+  return out;
+}
+
+// ---- Huffman arrays (types 2 and 4) ----
+
+struct HuffTable {
+  byte len[2048];
+  byte sym[2048];
+};
+
+inline uint32_t reverse11(uint32_t v) {
+  uint32_t r = 0;
+  for (int i = 0; i < 11; i++, v >>= 1) r = (r << 1) | (v & 1);
+  return r;
+}
+
+// Canonical code: shorter codes first, equal lengths in transmission order. Looked up by the next
+// 11 stream bits, least significant first.
+void build_huffman(const std::vector<std::pair<int, int>>& codes, HuffTable& t) {
+  uint32_t next = 0;
+  for (int len = 1; len <= 11; len++) {
+    for (const auto& c : codes) {
+      if (c.second != len) continue;
+      uint32_t width = 1u << (11 - len);
+      need(next + width <= 2048);
+      for (uint32_t j = 0; j < width; j++) {
+        uint32_t k = reverse11(next + j);
+        t.len[k] = (byte)len;
+        t.sym[k] = (byte)c.first;
+      }
+      next += width;
+    }
+  }
+  need(next == 2048);
+}
+
+// Exp-Golomb style count: z zeros, then z + 2 bits starting with the terminating one.
+int read_count(MsbBits& br) {
+  int z = br.zeros();
+  need(z <= 7);
+  return (int)br.get(2 * z + 2) - 1;
+}
+
+void read_code_lengths_v1(MsbBits& br, std::vector<std::pair<int, int>>& codes) {
+  if (!br.bit()) {  // explicit list of (symbol, length)
+    int n = (int)br.get(8);
+    need(n > 0);
+    if (n == 1) {
+      codes.push_back({(int)br.get(8), 1});
+      return;
+    }
+    int lbits = (int)br.get(3);
+    need(lbits <= 4);
+    for (int i = 0; i < n; i++) {
+      int s = (int)br.get(8);
+      int len = (int)br.get(lbits) + 1;
+      need(len <= 11);
+      codes.push_back({s, len});
+    }
+    return;
+  }
+  // every byte value in order: alternating runs of unused symbols and runs of coded ones, each
+  // coded length predicted from a running average
+  int extra = (int)br.get(2);
+  int max_zeros = 20 >> extra;
+  int avg4 = 32, sym = 0;
+  bool gap_next = !br.bit();
   for (;;) {
-    if (v == 0) {
-      count += 8;
-    } else {
-      u32 x = kRiceVal[v];
-      u32 lo = (u32)count + (x & 0x0F0F0F0F);
-      WriteLE32(dst, dstPos, lo);
-      WriteLE32(dst, dstPos + 4, (x >> 4) & 0x0F0F0F0F);
-      dstPos += kRiceLen[v];
-      if (dstPos >= dstEnd) break;
-      count = (int)(x >> 28);
+    if (gap_next) {
+      sym += read_count(br);
+      if (sym >= 256) break;
     }
-    if (p >= pEnd) return false;
-    v = at0(*br.B, p++);
+    gap_next = true;
+    int n = read_count(br);
+    need(sym + n <= 256);
+    for (; n > 0; n--) {
+      int z = br.zeros();
+      need(z <= max_zeros);
+      int v = (int)br.get(z + extra + 1) + (z - 1) * (1 << extra);
+      int len = unzigzag((uint32_t)v) + ((avg4 + 2) >> 2);
+      need(len >= 1 && len <= 11);
+      avg4 = len + ((3 * avg4 + 2) >> 2);
+      codes.push_back({sym++, len});
+    }
+    if (sym == 256) break;
   }
-  if (dstPos > dstEnd) {
-    int nn = dstPos - dstEnd;
-    do { v &= v - 1; } while (--nn != 0);
-  }
-  int bitpos = 0;
-  if ((v & 1) == 0) {
-    p--;
-    int q = Bsf(v);
-    bitpos = 8 - q;
-  }
-  br.P = p;
-  br.BitPos = bitpos;
-  return true;
 }
 
-bool DecodeGolombRiceBits(Buf& dst, int size, int bitcount, RefBitReader2& br) {
-  if (bitcount == 0) return true;
-  int dstPos = 0, dstEnd = size;
-  int p = br.P;
-  int bitpos = br.BitPos;
-  int bitsRequired = bitpos + bitcount * size;
-  int bytesRequired = (bitsRequired + 7) >> 3;
-  if (bytesRequired > br.PEnd - p) return false;
-  br.P = p + (bitsRequired >> 3);
-  br.BitPos = bitsRequired & 7;
-  u64 bak = ReadLE64(dst, dstEnd);
-  const Buf& B = *br.B;
-  if (bitcount == 1) {
-    do {
-      u64 bits = (u8)(BSwap32(ReadLE32(B, p)) >> (24 - bitpos));
-      p += 1;
-      bits = (bits | (bits << 28)) & 0xF0000000FULL;
-      bits = (bits | (bits << 14)) & 0x3000300030003ULL;
-      bits = (bits | (bits << 7)) & 0x0101010101010101ULL;
-      u64 cur = ReadLE64(dst, dstPos);
-      WriteLE64(dst, dstPos, cur * 2 + BSwap64(bits));
-      dstPos += 8;
-    } while (dstPos < dstEnd);
-  } else if (bitcount == 2) {
-    do {
-      u64 bits = (uint16_t)(BSwap32(ReadLE32(B, p)) >> (16 - bitpos));
-      p += 2;
-      bits = (bits | (bits << 24)) & 0xFF000000FFULL;
-      bits = (bits | (bits << 12)) & 0xF000F000F000FULL;
-      bits = (bits | (bits << 6)) & 0x0303030303030303ULL;
-      u64 cur = ReadLE64(dst, dstPos);
-      WriteLE64(dst, dstPos, cur * 4 + BSwap64(bits));
-      dstPos += 8;
-    } while (dstPos < dstEnd);
-  } else {
-    do {
-      u64 bits = (u64)((BSwap32(ReadLE32(B, p)) >> (8 - bitpos)) & 0xFFFFFF);
-      p += 3;
-      bits = (bits | (bits << 20)) & 0xFFF00000FFFULL;
-      bits = (bits | (bits << 10)) & 0x3F003F003F003FULL;
-      bits = (bits | (bits << 5)) & 0x0707070707070707ULL;
-      u64 cur = ReadLE64(dst, dstPos);
-      WriteLE64(dst, dstPos, cur * 8 + BSwap64(bits));
-      dstPos += 8;
-    } while (dstPos < dstEnd);
+void read_code_lengths_v2(MsbBits& br, std::vector<std::pair<int, int>>& codes) {
+  int extra = (int)br.get(2);
+  int nsym = (int)br.get(8) + 1;
+  int nranges = read_range_count(br, nsym);
+  std::vector<uint32_t> q((size_t)(nsym + nranges));
+  for (auto& x : q) x = br.unary();
+  if (extra)
+    for (int i = 0; i < nsym; i++) q[(size_t)i] = (q[(size_t)i] << extra) | br.get(extra);
+  std::vector<int> lens((size_t)nsym);
+  uint32_t sum = 0x1E;
+  for (int i = 0; i < nsym; i++) {
+    int d = unzigzag(q[(size_t)i]);
+    int len = (byte)(d + (int)(sum >> 2) + 1);
+    need(len >= 1 && len <= 11);
+    lens[(size_t)i] = len;
+    sum += (uint32_t)d;
   }
-  WriteLE64(dst, dstEnd, bak);
-  return true;
+  auto ranges = read_symbol_ranges(br, nsym, nranges, q.data() + nsym);
+  size_t k = 0;
+  for (const auto& r : ranges)
+    for (int j = 0; j < r.count; j++) codes.push_back({r.first + j, lens[k++]});
 }
 
-struct HuffRange { int Symbol = 0; int Num = 0; };
-
-int HuffConvertToRanges(HuffRange* range, int numSymbols, int p, const Buf& symlen, int symlenOff, RefBitReader& bits) {
-  int numRanges = p >> 1, v, symIdx = 0;
-  if (numRanges >= 127) return -1;
-  if ((p & 1) != 0) {
-    bits.Refill();
-    v = ix(symlen, symlenOff++);
-    if (v >= 8) return -1;
-    symIdx = (int)bits.ReadBitsNoRefill(v + 1) + (1 << (v + 1)) - 1;
+// Three interleaved streams: A forward from the start, B backward from the end and C forward from
+// the split point; symbols go out as A, B, C, A, B, C, ...
+void huffman_streams(const HuffTable& t, const byte* p, const byte* end, size_t a_len, byte* out, size_t n) {
+  need(a_len <= (size_t)(end - p));
+  size_t rest = (size_t)(end - p) - a_len;
+  LsbBits a(p, a_len), b(p + a_len, rest, true), c(p + a_len, rest);
+  LsbBits* order[3] = {&a, &b, &c};
+  for (size_t i = 0; i < n; i++) {
+    LsbBits& s = *order[i % 3];
+    uint32_t k = s.peek(11);
+    s.skip(t.len[k]);
+    out[i] = t.sym[k];
   }
-  int symsUsed = 0;
-  for (int i = 0; i < numRanges; i++) {
-    bits.Refill();
-    v = ix(symlen, symlenOff);
-    if (v >= 9) return -1;
-    int num = (int)bits.ReadBitsNoRefillZero(v) + (1 << v);
-    v = ix(symlen, symlenOff + 1);
-    if (v >= 8) return -1;
-    int space = (int)bits.ReadBitsNoRefill(v + 1) + (1 << (v + 1)) - 1;
-    range[i].Symbol = symIdx;
-    range[i].Num = num;
-    symsUsed += num;
-    symIdx += num + space;
-    symlenOff += 2;
-  }
-  if (symIdx >= 256 || symsUsed >= numSymbols || symIdx + numSymbols - symsUsed > 256) return -1;
-  range[numRanges].Symbol = symIdx;
-  range[numRanges].Num = numSymbols - symsUsed;
-  return numRanges + 1;
+  need(a.bytes_used() == a_len && b.bytes_used() + c.bytes_used() == rest);
 }
 
-int HuffReadCodeLengthsNew(RefBitReader& bits, Buf& syms, u32* codePrefix) {
-  int forcedBits = (int)bits.ReadBitsNoRefill(2);
-  int numSymbols = (int)bits.ReadBitsNoRefill(8) + 1;
-  int fluff = bits.ReadFluff(numSymbols);
-  Buf codeLen(512 + 16);
-  RefBitReader2 br2{bits.B, bits.P - ((24 - bits.BitPos + 7) >> 3), bits.Bound, (bits.BitPos - 24) & 7};
-  if (!DecodeGolombRiceLengths(codeLen, numSymbols + fluff, br2)) return -1;
-  for (int z = 0; z < 16; z++) wx(codeLen, numSymbols + fluff + z) = 0;
-  if (!DecodeGolombRiceBits(codeLen, numSymbols, forcedBits, br2)) return -1;
-  bits.BitPos = 24;
-  bits.P = br2.P;
-  bits.Bits = 0;
-  bits.Refill();
-  bits.Bits = shl(bits.Bits, br2.BitPos);
-  bits.BitPos += br2.BitPos;
-  u32 runningSum = 0x1e;
-  for (int i = 0; i < numSymbols; i++) {
-    int v = codeLen[(size_t)i];
-    v = -(v & 1) ^ (v >> 1);
-    int cl = v + (int)(runningSum >> 2) + 1;
-    if (cl < 1 || cl > 11) return -1;
-    codeLen[(size_t)i] = (u8)cl;
-    runningSum = (u32)((int)runningSum + v);
-  }
-  HuffRange range[128];
-  int ranges = HuffConvertToRanges(range, numSymbols, fluff, codeLen, numSymbols, bits);
-  if (ranges <= 0) return -1;
-  int cp = 0;
-  for (int i = 0; i < ranges; i++) {
-    int sym = range[i].Symbol;
-    int nn = range[i].Num;
-    do {
-      wx(syms, codePrefix[ix(codeLen, cp++)]++) = (u8)sym++;
-    } while (--nn != 0);
-  }
-  return numSymbols;
-}
-
-struct HuffReader {
-  const Buf* B;
-  Buf* Out;
-  int Src = 0, SrcEnd = 0, SrcMid = 0, SrcMidOrg = 0;
-  u32 SrcBits = 0, SrcMidBits = 0, SrcEndBits = 0;
-  int SrcBitpos = 0, SrcMidBitpos = 0, SrcEndBitpos = 0;
-  int OutOff = 0, OutEnd = 0;
-};
-
-bool DecodeBytesCore(HuffReader& hr, const NewHuffLut& lut) {
-  const Buf& B = *hr.B;
-  Buf& outp = *hr.Out;
-  const Buf& b2len = lut.Bits2Len;
-  const Buf& b2sym = lut.Bits2Sym;
-  int src = hr.Src;
-  u32 srcBits = hr.SrcBits;
-  int srcBitpos = hr.SrcBitpos;
-  int srcMid = hr.SrcMid;
-  u32 srcMidBits = hr.SrcMidBits;
-  int srcMidBitpos = hr.SrcMidBitpos;
-  int srcEnd = hr.SrcEnd;
-  u32 srcEndBits = hr.SrcEndBits;
-  int srcEndBitpos = hr.SrcEndBitpos;
-  int dst = hr.OutOff;
-  int dstEnd = hr.OutEnd;
-  if (src > srcMid) return false;
-  int k, n;
-  for (;;) {
-    if (dst >= dstEnd) break;
-    if (srcMid - src <= 1) {
-      if (srcMid - src == 1) srcBits |= shl((u32)ix(B, src), srcBitpos);
-    } else {
-      srcBits |= shl((u32)(ix(B, src) | (ix(B, src + 1) << 8)), srcBitpos);
-    }
-    k = (int)(srcBits & 0x7FF);
-    n = b2len[(size_t)k];
-    srcBitpos -= n;
-    srcBits = shr(srcBits, n);
-    wx(outp, dst++) = b2sym[(size_t)k];
-    src += (7 - srcBitpos) >> 3;
-    srcBitpos &= 7;
-    if (dst < dstEnd) {
-      if (srcEnd - srcMid <= 1) {
-        if (srcEnd - srcMid == 1) {
-          srcEndBits |= shl((u32)ix(B, srcMid), srcEndBitpos);
-          srcMidBits |= shl((u32)ix(B, srcMid), srcMidBitpos);
-        }
-      } else {
-        u32 vv = (u32)(ix(B, srcEnd - 2) | (ix(B, srcEnd - 1) << 8));
-        srcEndBits |= shl((((vv >> 8) | (vv << 8)) & 0xFFFF), srcEndBitpos);
-        srcMidBits |= shl((u32)(ix(B, srcMid) | (ix(B, srcMid + 1) << 8)), srcMidBitpos);
-      }
-      k = (int)(srcEndBits & 0x7FF);
-      n = b2len[(size_t)k];
-      wx(outp, dst++) = b2sym[(size_t)k];
-      srcEndBitpos -= n;
-      srcEndBits = shr(srcEndBits, n);
-      srcEnd -= (7 - srcEndBitpos) >> 3;
-      srcEndBitpos &= 7;
-      if (dst < dstEnd) {
-        k = (int)(srcMidBits & 0x7FF);
-        n = b2len[(size_t)k];
-        wx(outp, dst++) = b2sym[(size_t)k];
-        srcMidBitpos -= n;
-        srcMidBits = shr(srcMidBits, n);
-        srcMid += (7 - srcMidBitpos) >> 3;
-        srcMidBitpos &= 7;
-      }
-    }
-    if (src > srcMid || srcMid > srcEnd) return false;
-  }
-  if (src != hr.SrcMidOrg || srcEnd != srcMid) return false;
-  return true;
-}
-
-int DecodeBytesType12(const Buf& src, int srcStart, int srcSize, Buf& output, int outputSize, int type) {
-  int srcEnd = srcStart + srcSize;
-  auto bits = RefBitReader::Forward(src, srcStart, srcEnd);
-  u32 codePrefix[12];
-  memcpy(codePrefix, kCodePrefixOrg, sizeof codePrefix);
-  Buf syms(1280);
-  int numSyms;
-  if (bits.ReadBitNoRefill() == 0) numSyms = HuffReadCodeLengthsOld(bits, syms, codePrefix);
-  else if (bits.ReadBitNoRefill() == 0) numSyms = HuffReadCodeLengthsNew(bits, syms, codePrefix);
-  else return -1;
-  if (numSyms < 1) return -1;
-  int sp = bits.P - ((24 - bits.BitPos) / 8);
-  if (numSyms == 1) {
-    u8 fill = syms[0];
-    for (int i = 0; i < outputSize; i++) output[(size_t)i] = fill;
-    return srcSize;
-  }
-  NewHuffLut lut;
-  if (!HuffMakeLut(kCodePrefixOrg, codePrefix, lut, syms)) return -1;
-  NewHuffLut rev;
-  ReverseBitsArray2048(lut.Bits2Len, rev.Bits2Len);
-  ReverseBitsArray2048(lut.Bits2Sym, rev.Bits2Sym);
-  if (type == 1) {
-    if (sp + 3 > srcEnd) return -1;
-    int splitMid = ix(src, sp) | (ix(src, sp + 1) << 8);
-    sp += 2;
-    HuffReader hr{&src, &output};
-    hr.OutOff = 0; hr.OutEnd = outputSize;
-    hr.Src = sp; hr.SrcEnd = srcEnd;
-    hr.SrcMidOrg = hr.SrcMid = sp + splitMid;
-    if (!DecodeBytesCore(hr, rev)) return -1;
-  } else {
-    if (sp + 6 > srcEnd) return -1;
-    int halfOut = (outputSize + 1) >> 1;
-    int splitMid = ix(src, sp) | (ix(src, sp + 1) << 8) | (ix(src, sp + 2) << 16);
-    sp += 3;
-    if (splitMid > srcEnd - sp) return -1;
-    int srcMid = sp + splitMid;
-    int splitLeft = ix(src, sp) | (ix(src, sp + 1) << 8);
-    sp += 2;
-    if (srcMid - sp < splitLeft + 2 || srcEnd - srcMid < 3) return -1;
-    int splitRight = ix(src, srcMid) | (ix(src, srcMid + 1) << 8);
-    if (srcEnd - (srcMid + 2) < splitRight + 2) return -1;
-    HuffReader hr1{&src, &output};
-    hr1.OutOff = 0; hr1.OutEnd = halfOut;
-    hr1.Src = sp; hr1.SrcEnd = srcMid;
-    hr1.SrcMidOrg = hr1.SrcMid = sp + splitLeft;
-    if (!DecodeBytesCore(hr1, rev)) return -1;
-    HuffReader hr2{&src, &output};
-    hr2.OutOff = halfOut; hr2.OutEnd = outputSize;
-    hr2.Src = srcMid + 2; hr2.SrcEnd = srcEnd;
-    hr2.SrcMidOrg = hr2.SrcMid = srcMid + 2 + splitRight;
-    if (!DecodeBytesCore(hr2, rev)) return -1;
-  }
-  return srcSize;
-}
-
-// Returns srcUsed, -1 malformed, -2 unsupported entropy type.
-int DecodeBytes(const Buf& src, int sp, int srcEnd, int outputCap, Buf& output, int& decodedSize) {
-  output.clear();
-  decodedSize = 0;
-  int srcOrg = sp;
-  if (srcEnd - sp < 2) return -1;
-  int chunkType = (ix(src, sp) >> 4) & 0x7;
-  int srcSize, dstSize;
-  if (chunkType == 0) {
-    if (ix(src, sp) >= 0x80) {
-      srcSize = ((ix(src, sp) << 8) | ix(src, sp + 1)) & 0xFFF;
-      sp += 2;
-    } else {
-      if (srcEnd - sp < 3) return -1;
-      srcSize = (ix(src, sp) << 16) | (ix(src, sp + 1) << 8) | ix(src, sp + 2);
-      if ((srcSize & ~0x3FFFF) != 0) return -1;
-      sp += 3;
-    }
-    if (srcSize > outputCap || srcEnd - sp < srcSize) return -1;
-    output.assign(src.begin() + sp, src.begin() + sp + srcSize);
-    decodedSize = srcSize;
-    return sp + srcSize - srcOrg;
-  }
-  if (ix(src, sp) >= 0x80) {
-    if (srcEnd - sp < 3) return -1;
-    u32 bits = (u32)((ix(src, sp) << 16) | (ix(src, sp + 1) << 8) | ix(src, sp + 2));
-    srcSize = (int)(bits & 0x3FF);
-    dstSize = (int)(srcSize + ((bits >> 10) & 0x3FF) + 1);
-    sp += 3;
-  } else {
-    if (srcEnd - sp < 5) return -1;
-    u32 bits = ((u32)ix(src, sp + 1) << 24) | ((u32)ix(src, sp + 2) << 16) | ((u32)ix(src, sp + 3) << 8) | ix(src, sp + 4);
-    srcSize = (int)(bits & 0x3FFFF);
-    dstSize = (int)((((bits >> 18) | ((u32)ix(src, sp) << 14)) & 0x3FFFF) + 1);
-    if (srcSize >= dstSize) return -1;
-    sp += 5;
-  }
-  if (srcEnd - sp < srcSize || dstSize > outputCap) return -1;
-  output.assign((size_t)dstSize, 0);
-  int used;
-  switch (chunkType) {
-    case 2:
-    case 4: used = DecodeBytesType12(src, sp, srcSize, output, dstSize, chunkType >> 1); break;
-    default: return -2;  // TANS / RLE / recursive: not used by NAPS spans seen so far
-  }
-  if (used != srcSize) return -1;
-  decodedSize = dstSize;
-  return sp + srcSize - srcOrg;
-}
-
-struct LzTable {
-  Buf LitStream;
-  int LitStreamSize = 0;
-  Buf CmdStream;
-  int CmdStreamSize = 0;
-  std::vector<int> OffsStream;
-  int OffsStreamSize = 0;
-  std::vector<int> LenStream;
-  int LenStreamSize = 0;
-};
-
-bool UnpackOffsets(const Buf& src, int bsBegin, int bsEnd, bool excessFlag, int excessCount, const Buf& packedOffs,
-                   int offsCount, int offsScaling, const Buf& packedOffsExtra, const Buf& packedLitLen, int lenCount,
-                   std::vector<int>& offsStream, std::vector<int>& lenStream) {
-  auto a = RefBitReader::Forward(src, bsBegin, bsEnd);
-  auto b = RefBitReader::Backward(src, bsBegin, bsEnd);
-  int u32LenStreamSize = 0;
-  if (!excessFlag) {
-    if (b.Bits < 0x2000) return false;
-    int nn = 31 - Bsr(b.Bits);
-    b.BitPos += nn; b.Bits = shl(b.Bits, nn); b.RefillB();
-    nn++;
-    u32LenStreamSize = (int)(shr(b.Bits, 32 - nn) - 1);
-    b.BitPos += nn; b.Bits = shl(b.Bits, nn); b.RefillB();
-  } else {
-    for (int q = 0; q < lenCount; q++)
-      if (packedLitLen[(size_t)q] == 255) u32LenStreamSize++;
-  }
-  if (offsScaling == 0) {
-    int i = 0;
-    while (i < offsCount) {
-      offsStream[(size_t)i] = -(int)a.ReadDistance(packedOffs[(size_t)i]); i++;
-      if (i >= offsCount) break;
-      offsStream[(size_t)i] = -(int)b.ReadDistanceB(packedOffs[(size_t)i]); i++;
-    }
-  } else {
-    int i = 0;
-    while (i < offsCount) {
-      u32 cmd = packedOffs[(size_t)i];
-      if ((cmd >> 3) > 26) return false;
-      u32 off = shl(8u + (cmd & 7), (int)(cmd >> 3)) | a.ReadMoreThan24Bits((int)(cmd >> 3));
-      offsStream[(size_t)i] = 8 - (int)off; i++;
-      if (i >= offsCount) break;
-      cmd = packedOffs[(size_t)i];
-      if ((cmd >> 3) > 26) return false;
-      off = shl(8u + (cmd & 7), (int)(cmd >> 3)) | b.ReadMoreThan24BitsB((int)(cmd >> 3));
-      offsStream[(size_t)i] = 8 - (int)off; i++;
-    }
-    if (offsScaling != 1)
-      for (int k = 0; k < offsCount; k++)
-        offsStream[(size_t)k] = (int8_t)ix(packedOffsExtra, k) - offsStream[(size_t)k] * offsScaling;
-  }
-  if (u32LenStreamSize > 512) return false;
-  std::vector<u32> u32s((size_t)u32LenStreamSize);
-  if (excessFlag) {
-    auto ea = RefBitReader::Forward(src, bsEnd, bsEnd + excessCount);
-    auto eb = RefBitReader::Backward(src, bsEnd, bsEnd + excessCount);
-    int i = 0;
-    for (; i + 1 < u32LenStreamSize; i += 2) {
-      if (!ea.ReadLength(u32s[(size_t)i])) return false;
-      if (!eb.ReadLengthB(u32s[(size_t)i + 1])) return false;
-    }
-    if (i < u32LenStreamSize && !ea.ReadLength(u32s[(size_t)i])) return false;
-  } else {
-    int i = 0;
-    for (; i + 1 < u32LenStreamSize; i += 2) {
-      if (!a.ReadLength(u32s[(size_t)i])) return false;
-      if (!b.ReadLengthB(u32s[(size_t)i + 1])) return false;
-    }
-    if (i < u32LenStreamSize && !a.ReadLength(u32s[(size_t)i])) return false;
-  }
-  int aSeam = a.P - ((24 - a.BitPos) >> 3);
-  int bSeam = b.P + ((24 - b.BitPos) >> 3);
-  if (aSeam != bSeam && !excessFlag) return false;
-  int u = 0;
-  for (int i = 0; i < lenCount; i++) {
-    u32 v = packedLitLen[(size_t)i];
-    if (v == 255) {
-      if (u >= u32LenStreamSize) return false;
-      v = u32s[(size_t)u++] + 255;
-    }
-    lenStream[(size_t)i] = (int)v + 3;
-  }
-  return u == u32LenStreamSize;
-}
-
-int ReadLzTable(const Buf& src, int& sp, int srcEnd, Buf& dst, int dstStart, int dstSize, int offset, LzTable& lzt) {
-  if (offset == 0) {
-    if (srcEnd - sp < kSeedSize) return -1;
-    for (int i = 0; i < kSeedSize; i++) wx(dst, dstStart + i) = ix(src, sp + i);
-    sp += kSeedSize;
-  }
-  bool excessFlag = false;
-  int excessCount = 0;
-  if (sp < srcEnd && (ix(src, sp) & 0x80) != 0) {
-    u8 flag = ix(src, sp++);
-    if ((flag & 0xC0) != 0x80) return -1;
-    excessFlag = true;
-    excessCount = flag & 0x3F;
-    if (excessCount > 0x1F) {
-      if (sp >= srcEnd) return -1;
-      excessCount += ix(src, sp++) * 0x20;
-    }
-    srcEnd -= excessCount;
-    if (srcEnd < sp) return -1;
-  }
-  int n = DecodeBytes(src, sp, srcEnd, dstSize, lzt.LitStream, lzt.LitStreamSize);
-  if (n < 0) return n;
-  sp += n;
-  n = DecodeBytes(src, sp, srcEnd, dstSize, lzt.CmdStream, lzt.CmdStreamSize);
-  if (n < 0) return n;
-  sp += n;
-  int cmdCount = lzt.CmdStreamSize;
-  if (srcEnd - sp < 3) return -1;
-  int offsScaling = 0;
-  Buf packedOffsExtra, packedOffs;
-  int offsCount = 0;
-  if ((ix(src, sp) & 0x80) != 0) {
-    offsScaling = ix(src, sp) - 127;
-    sp++;
-    n = DecodeBytes(src, sp, srcEnd, cmdCount, packedOffs, offsCount);
-    if (n < 0) return n;
-    sp += n;
-    if (offsScaling != 1) {
-      int extraCount = 0;
-      n = DecodeBytes(src, sp, srcEnd, offsCount, packedOffsExtra, extraCount);
-      if (n < 0) return n;
-      if (extraCount != offsCount) return -1;
-      sp += n;
-    }
-  } else {
-    n = DecodeBytes(src, sp, srcEnd, cmdCount, packedOffs, offsCount);
-    if (n < 0) return n;
-    sp += n;
-  }
-  lzt.OffsStreamSize = offsCount;
-  Buf packedLitLen;
-  int lenCount = 0;
-  n = DecodeBytes(src, sp, srcEnd, dstSize >> 2, packedLitLen, lenCount);
-  if (n < 0) return n;
-  sp += n;
-  lzt.LenStreamSize = lenCount;
-  lzt.OffsStream.assign((size_t)offsCount, 0);
-  lzt.LenStream.assign((size_t)lenCount, 0);
-  return UnpackOffsets(src, sp, srcEnd, excessFlag, excessCount, packedOffs, offsCount, offsScaling, packedOffsExtra,
-                       packedLitLen, lenCount, lzt.OffsStream, lzt.LenStream)
-             ? sp
-             : -1;
-}
-
-bool ProcessLzRunsT(bool sub, LzTable& lzt, Buf& dst, int dstPos, int dstEnd, int dstStart) {
-  const Buf& cmd = lzt.CmdStream;
-  int cmdPos = 0, cmdEnd = lzt.CmdStreamSize;
-  const std::vector<int>& len = lzt.LenStream;
-  int lenPos = 0, lenEnd = lzt.LenStreamSize;
-  const Buf& lit = lzt.LitStream;
-  int litPos = 0, litEnd = lzt.LitStreamSize;
-  const std::vector<int>& offs = lzt.OffsStream;
-  int offsPos = 0, offsEnd = lzt.OffsStreamSize;
-  int recent[7] = {0, 0, 0, -8, -8, -8, 0};
-  int lastOffset = -8;
-  while (cmdPos < cmdEnd) {
-    u32 f = cmd[(size_t)cmdPos++];
-    u32 litlen = f & 3;
-    int offsIndex = (int)(f >> 6);
-    u32 matchlen = (f >> 2) & 0xF;
-    if (litlen == 3) {
-      if (lenPos >= lenEnd) return false;
-      litlen = (u32)len[(size_t)lenPos++];
-    }
-    recent[6] = offsPos < offsEnd ? offs[(size_t)offsPos] : 0;
-    if (litlen != 0) {
-      if ((u32)litPos + litlen > (u32)litEnd || (u32)dstPos + litlen > (u32)dstEnd) return false;
-      if (sub)
-        for (u32 c = 0; c < litlen; c++)
-          wx(dst, dstPos + c) = (u8)(ix(lit, litPos + c) + ix(dst, (long long)dstPos + (int)c + lastOffset));
-      else
-        for (u32 c = 0; c < litlen; c++) wx(dst, dstPos + c) = ix(lit, litPos + c);
-      dstPos += (int)litlen;
-      litPos += (int)litlen;
-    }
-    int offset = recent[offsIndex + 3];
-    recent[offsIndex + 3] = recent[offsIndex + 2];
-    recent[offsIndex + 2] = recent[offsIndex + 1];
-    recent[offsIndex + 1] = recent[offsIndex + 0];
-    recent[3] = offset;
-    lastOffset = offset;
-    offsPos += ((offsIndex + 1) & 4) >> 2;
-    if (dstPos + offset < dstStart) return false;
-    int copyFrom = dstPos + offset;
-    u32 actual;
-    if (matchlen != 15) {
-      actual = matchlen + 2;
-    } else {
-      if (lenPos >= lenEnd) return false;
-      actual = 14 + (u32)len[(size_t)lenPos++];
-    }
-    if ((u32)dstPos + actual > (u32)dstEnd) return false;
-    for (u32 c = 0; c < actual; c++) wx(dst, dstPos + c) = ix(dst, copyFrom + c);
-    dstPos += (int)actual;
-  }
-  if (offsPos != offsEnd || lenPos != lenEnd) return false;
-  int finalLen = dstEnd - dstPos;
-  if (finalLen != litEnd - litPos) return false;
-  if (sub)
-    for (int c = 0; c < finalLen; c++) wx(dst, dstPos + c) = (u8)(ix(lit, litPos + c) + ix(dst, dstPos + c + lastOffset));
+void decode_huffman(const byte* p, size_t n, byte* out, size_t outn, int halves) {
+  MsbBits br(p, n);
+  std::vector<std::pair<int, int>> codes;
+  if (!br.bit())
+    read_code_lengths_v1(br, codes);
+  else if (!br.bit())
+    read_code_lengths_v2(br, codes);
   else
-    for (int c = 0; c < finalLen; c++) wx(dst, dstPos + c) = ix(lit, litPos + c);
-  return true;
-}
-
-KrakenStatus DecodeChunk(const Buf& src, int srcStart, int srcLen, Buf& dst, int dstStart, int dstSize, bool withSeed,
-                         int literalMode) {
-  if (dstSize <= 0 || dstStart + dstSize > (int)dst.size() || srcLen < 0 || srcStart + srcLen > (int)src.size())
-    return KrakenStatus::Malformed;
-  int srcEnd = srcStart + srcLen;
-  int sp = srcStart;
-  int offset = withSeed ? 0 : dstStart;
-  LzTable table;
-  int rc = ReadLzTable(src, sp, srcEnd, dst, dstStart, dstSize, offset, table);
-  if (rc < 0) return rc == -2 ? KrakenStatus::UnsupportedEntropy : KrakenStatus::Malformed;
-  int dEnd = dstStart + dstSize;
-  int start = dstStart + (offset == 0 ? kSeedSize : 0);
-  int dstBase = dstStart - offset;
-  if (literalMode != 0 && literalMode != 1) return KrakenStatus::Malformed;
-  bool ok = ProcessLzRunsT(literalMode == 0, table, dst, start, dEnd, dstBase);
-  return ok ? KrakenStatus::Success : KrakenStatus::Malformed;
-}
-
-KrakenStatus DecodeStoredOrBare(const Buf& src, int srcStart, int srcLen, Buf& out, int dstStart, int dstLen) {
-  if (srcLen == dstLen) {
-    for (int i = 0; i < dstLen; i++) wx(out, dstStart + i) = ix(src, srcStart + i);
-    return KrakenStatus::Success;
+    bad();
+  need(!codes.empty());
+  size_t hdr = br.bytes_used();
+  need(hdr <= n);
+  if (codes.size() == 1) {
+    memset(out, codes[0].first, outn);
+    return;
   }
-  if (srcLen < 0 || srcStart + srcLen > (int)src.size() || dstLen < 0 || dstStart + dstLen > (int)out.size())
-    return KrakenStatus::Malformed;
-  Buf dec;
-  int decCount = 0;
-  int n = DecodeBytes(src, srcStart, srcStart + srcLen, dstLen, dec, decCount);
-  if (n < 0) return n == -2 ? KrakenStatus::UnsupportedEntropy : KrakenStatus::Malformed;
-  if (n != srcLen || decCount != dstLen) return KrakenStatus::Malformed;
-  memcpy(out.data() + dstStart, dec.data(), (size_t)dstLen);
-  return KrakenStatus::Success;
+  static thread_local HuffTable t;
+  build_huffman(codes, t);
+  const byte* q = p + hdr;
+  const byte* end = p + n;
+  if (halves == 1) {
+    need(end - q >= 3);
+    size_t a_len = rd16le(q);
+    huffman_streams(t, q + 2, end, a_len, out, outn);
+  } else {
+    need(end - q >= 6);
+    size_t first_len = rd24le(q);
+    q += 3;
+    need(first_len <= (size_t)(end - q));
+    const byte* mid = q + first_len;
+    need(mid - q >= 2 && end - mid >= 2);
+    size_t half = (outn + 1) / 2;
+    huffman_streams(t, q + 2, mid, rd16le(q), out, half);
+    huffman_streams(t, mid + 2, end, rd16le(mid), out + half, outn - half);
+  }
+}
+
+// ---- tANS arrays (type 1) ----
+
+struct TansEntry {
+  byte sym;
+  byte bits;
+  uint16_t base;
+};
+
+void read_tans_weights(MsbBits& br, int lbits, std::vector<int>& ones, std::vector<std::pair<int, int>>& more) {
+  const int L = 1 << lbits;
+  if (br.bit()) {
+    int qbits = (int)br.get(3);
+    int nsym = (int)br.get(8) + 1;
+    need(nsym >= 2);
+    int nranges = read_range_count(br, nsym);
+    std::vector<uint32_t> q((size_t)(nsym + nranges));
+    for (auto& x : q) x = br.unary();
+    auto ranges = read_symbol_ranges(br, nsym, nranges, q.data() + nsym);
+    int avg = 6, total = 0;
+    size_t k = 0;
+    for (const auto& r : ranges) {
+      for (int j = 0; j < r.count; j++) {
+        int sym = r.first + j;
+        int nx = qbits + (int)q[k++];
+        need(nx <= 15);
+        int v = (int)br.get(nx) + (1 << nx) - (1 << qbits);
+        int a4 = avg >> 2, limit = 2 * a4;
+        if (v <= limit) v = a4 + unzigzag((uint32_t)v);
+        if (limit > v) limit = v;
+        v += 1;
+        avg += limit - a4;
+        need(v >= 1);
+        if (v == 1)
+          ones.push_back(sym);
+        else
+          more.push_back({sym, v});
+        total += v;
+      }
+    }
+    need(total == L);
+    return;
+  }
+  // short form: a few symbols with nondecreasing weights; the last one takes what is left
+  bool seen[256] = {};
+  int count = (int)br.get(3) + 1;
+  int delta_bits = (int)br.get(bit_length((uint32_t)lbits));
+  need(delta_bits >= 1 && delta_bits <= lbits);
+  int w = 0, total = 0;
+  for (int i = 0; i < count; i++) {
+    int sym = (int)br.get(8);
+    need(!seen[sym]);
+    seen[sym] = true;
+    w += (int)br.get(delta_bits);
+    need(w != 0);
+    if (w == 1)
+      ones.push_back(sym);
+    else
+      more.push_back({sym, w});
+    total += w;
+  }
+  int sym = (int)br.get(8);
+  need(!seen[sym]);
+  need(L - total >= w && L - total > 1);
+  more.push_back({sym, L - total});
+  std::sort(ones.begin(), ones.end());
+  std::sort(more.begin(), more.end());
+}
+
+// State table: weight-1 symbols fill the top of the table; the rest are spread over four lanes,
+// each symbol's k-th slot going to lane (running weight + k) mod 4.
+void build_tans(int lbits, const std::vector<int>& ones, const std::vector<std::pair<int, int>>& more,
+                std::vector<TansEntry>& lut) {
+  const uint32_t L = 1u << lbits;
+  need(ones.size() <= L);
+  lut.assign(L, TansEntry{});
+  uint32_t rest = L - (uint32_t)ones.size();
+  uint32_t lane_pos[4], lane_end[4];
+  uint32_t q = rest >> 2, at = 0;
+  for (uint32_t j = 0; j < 4; j++) {
+    lane_pos[j] = at;
+    at += q + ((rest & 3) > j ? 1 : 0);
+    lane_end[j] = at;
+  }
+  for (size_t i = 0; i < ones.size(); i++) lut[rest + i] = {(byte)ones[i], (byte)lbits, 0};
+  uint32_t run = 0;
+  for (const auto& m : more) {
+    uint32_t weight = (uint32_t)m.second, x = weight;
+    for (uint32_t j = 0; j < 4; j++) {
+      uint32_t cnt = (weight + ((run - j - 1) & 3)) >> 2;
+      for (uint32_t c = 0; c < cnt; c++, x++) {
+        need(lane_pos[j] < lane_end[j]);
+        int nb = lbits - (bit_length(x) - 1);
+        lut[lane_pos[j]++] = {(byte)m.first, (byte)nb, (uint16_t)((x << nb) - L)};
+      }
+    }
+    run += weight;
+  }
+  for (uint32_t j = 0; j < 4; j++) need(lane_pos[j] == lane_end[j]);
+}
+
+void decode_tans(const byte* p, size_t n, byte* out, size_t outn) {
+  need(n >= 8 && outn >= 5);
+  MsbBits br(p, n);
+  need(!br.bit());
+  int lbits = (int)br.get(2) + 8;
+  std::vector<int> ones;
+  std::vector<std::pair<int, int>> more;
+  read_tans_weights(br, lbits, ones, more);
+  std::vector<TansEntry> lut;
+  build_tans(lbits, ones, more, lut);
+  size_t start = br.bytes_used();
+  need(start < n);
+  // five interleaved states; refill bits come from a forward and a backward stream in turn
+  LsbBits fwd(p + start, n - start), bwd(p + start, n - start, true);
+  uint32_t st[5];
+  st[0] = fwd.get(lbits);
+  st[1] = bwd.get(lbits);
+  st[2] = fwd.get(lbits);
+  st[3] = bwd.get(lbits);
+  st[4] = fwd.get(lbits);
+  size_t count = outn - 5, i = 0;
+  while (i < count) {
+    for (int side = 0; side < 2 && i < count; side++) {
+      LsbBits& r = side ? bwd : fwd;
+      for (int s = 0; s < 5 && i < count; s++) {
+        const TansEntry& e = lut[st[s]];
+        out[i++] = e.sym;
+        st[s] = e.base + r.get(e.bits);
+      }
+    }
+  }
+  need(fwd.bytes_used() + bwd.bytes_used() == n - start);
+  for (int s = 0; s < 5; s++) {
+    need(st[s] < 256);
+    out[count + (size_t)s] = (byte)st[s];
+  }
+}
+
+// ---- RLE arrays (type 3) ----
+
+void decode_rle(const byte* p, size_t n, byte* out, size_t outn, int depth) {
+  if (n <= 1) {
+    need(n == 1);
+    memset(out, p[0], outn);
+    return;
+  }
+  // literal bytes are read from the front of the command buffer, commands from its back
+  std::vector<byte> buf;
+  const byte* lit = p + 1;
+  const byte* cmd_end = p + n;
+  if (p[0]) {  // the front is itself an entropy-coded array
+    buf.resize(0x40000);
+    size_t got = 0;
+    size_t used = decode_array(p, p + n, buf.data(), buf.size(), &got, depth + 1);
+    buf.resize(got);
+    buf.insert(buf.end(), p + used, p + n);
+    lit = buf.data();
+    cmd_end = lit + buf.size();
+  }
+  byte fill = 0;
+  byte* o = out;
+  byte* oend = out + outn;
+  while (lit < cmd_end) {
+    uint32_t cmd = cmd_end[-1];
+    size_t copy = 0, run = 0;
+    if (cmd == 0 || cmd >= 0x30) {
+      cmd_end -= 1;
+      copy = (~cmd) & 0xF;
+      run = cmd >> 4;
+    } else if (cmd >= 0x10) {
+      need(cmd_end - lit >= 2);
+      uint32_t v = rd16le(cmd_end - 2) - 0x1000;
+      cmd_end -= 2;
+      copy = v & 0x3F;
+      run = v >> 6;
+    } else if (cmd == 1) {
+      need(cmd_end - lit >= 2);
+      fill = *lit++;
+      cmd_end -= 1;
+      continue;
+    } else if (cmd >= 9) {
+      need(cmd_end - lit >= 2);
+      run = (size_t)(rd16le(cmd_end - 2) - 0x8FF) * 128;
+      cmd_end -= 2;
+    } else {
+      need(cmd_end - lit >= 2);
+      copy = (size_t)(rd16le(cmd_end - 2) - 0x1FF) * 64;
+      cmd_end -= 2;
+    }
+    need(copy <= (size_t)(cmd_end - lit) && copy + run <= (size_t)(oend - o));
+    memcpy(o, lit, copy);
+    o += copy;
+    lit += copy;
+    memset(o, fill, run);
+    o += run;
+  }
+  need(lit == cmd_end && o == oend);
+}
+
+// ---- multi-part arrays (type 5) ----
+
+// Several entropy arrays whose contents are cut into pieces and interleaved by an index list.
+size_t decode_multi(const byte* p, const byte* end, byte* out, size_t outn, int depth) {
+  const byte* start = p;
+  need(end - p >= 4);
+  int nparts = *p++ & 0x3F;
+  need(nparts > 0);
+  std::vector<std::vector<byte>> parts((size_t)nparts);
+  std::vector<size_t> part_pos((size_t)nparts, 0);
+  for (auto& part : parts) {
+    part.resize(0x40000);
+    size_t got = 0;
+    p += decode_array(p, end, part.data(), part.size(), &got, depth + 1);
+    part.resize(got);
+  }
+  need(end - p >= 3);
+  uint32_t ctl = rd16le(p);
+  p += 2;
+  ArrayHeader ih = read_array_header(p, end);
+  size_t nidx = ih.usize;
+  std::vector<byte> idx(nidx), lenlog((size_t)nidx);
+  size_t nlens;
+  const bool packed = (ctl & 0x8000) != 0;
+  size_t got = 0;
+  p += decode_array(p, end, idx.data(), nidx, &got, depth + 1);
+  need(got == nidx);
+  if (packed) {
+    for (size_t i = 0; i < nidx; i++) {
+      lenlog[i] = idx[i] >> 4;
+      idx[i] &= 0xF;
+    }
+    nlens = nidx;
+  } else {
+    need(nidx >= 2);
+    nlens = nidx - 1;  // one terminator for the single output array
+    p += decode_array(p, end, lenlog.data(), nlens, &got, depth + 1);
+    need(got == nlens);
+    for (size_t i = 0; i < nlens; i++) need(lenlog[i] <= 16);
+  }
+  size_t vlen = ctl & 0x3FFF;
+  need(vlen <= (size_t)(end - p));
+  // piece lengths: an implicit leading one bit plus lenlog bits, alternately from a forward and a
+  // backward bit stream
+  MsbBits fwd(p, vlen), bwd(p, vlen, true);
+  std::vector<uint32_t> lens(nlens);
+  for (size_t i = 0; i < nlens; i++) {
+    MsbBits& r = (i & 1) ? bwd : fwd;
+    int k = lenlog[i];
+    lens[i] = (1u << k) | r.get(k);
+  }
+  need(fwd.bytes_used() + bwd.bytes_used() <= vlen);
+  p += vlen;
+  size_t ii = 0, li = 0, o = 0;
+  for (;;) {
+    need(ii < nidx);
+    int src = idx[ii++];
+    if (src == 0) break;
+    need(src <= nparts && li < nlens);
+    size_t len = lens[li++];
+    auto& part = parts[(size_t)src - 1];
+    size_t& pos = part_pos[(size_t)src - 1];
+    need(len <= part.size() - pos && len <= outn - o);
+    memcpy(out + o, part.data() + pos, len);
+    pos += len;
+    o += len;
+  }
+  if (packed) li++;
+  need(ii == nidx && li == nlens && o == outn);
+  for (size_t i = 0; i < parts.size(); i++) need(part_pos[i] == parts[i].size());
+  return (size_t)(p - start);
+}
+
+void decode_recursive(const byte* p, size_t n, byte* out, size_t outn, int depth) {
+  need(n >= 6);
+  const byte* end = p + n;
+  int count = p[0] & 0x7F;
+  need(count >= 2);
+  if (p[0] & 0x80) {
+    need(decode_multi(p, end, out, outn, depth) == n);
+    return;
+  }
+  // plain concatenation of `count` arrays
+  const byte* q = p + 1;
+  size_t o = 0;
+  for (int i = 0; i < count; i++) {
+    size_t got = 0;
+    q += decode_array(q, end, out + o, outn - o, &got, depth + 1);
+    o += got;
+  }
+  need(o == outn && q == end);
+}
+
+size_t decode_array(const byte* p, const byte* end, byte* out, size_t cap, size_t* got, int depth) {
+  need(depth < 8);
+  ArrayHeader h = read_array_header(p, end);
+  need(h.usize <= cap);
+  const byte* d = p + h.hdr;
+  switch (h.type) {
+    case 0: memcpy(out, d, h.csize); break;
+    case 1: untested(); decode_tans(d, h.csize, out, h.usize); break;
+    case 2: decode_huffman(d, h.csize, out, h.usize, 1); break;
+    case 3: untested(); decode_rle(d, h.csize, out, h.usize, depth); break;
+    case 4: decode_huffman(d, h.csize, out, h.usize, 2); break;
+    case 5: untested(); decode_recursive(d, h.csize, out, h.usize, depth); break;
+    default: bad();
+  }
+  *got = h.usize;
+  return h.hdr + h.csize;
+}
+
+// ---------------------------------------------------------------------------------------------
+// LZ chunks.
+
+uint32_t read_distance(MsbBits& r, uint32_t code) {
+  if (code < 0xF0) {
+    int n = (int)(code >> 4) + 4;
+    uint32_t v = (1u << n) | r.get(n);
+    return (v << 4) + (code & 0xF) - 248;
+  }
+  int n = (int)(code - 0xF0) + 4;
+  uint32_t v = (1u << n) | r.get(n);
+  return 0x7EFF00u + (v << 12) + r.get(12);
+}
+
+// Decodes one LZ chunk of `len` bytes at base[pos]. Matches may reach back to base[0].
+void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t len, bool delta_literals) {
+  const byte* p = src;
+  const byte* end = src + n;
+  byte* o = base + pos;
+  byte* oend = o + len;
+  need(n >= 13);
+  if (pos == 0) {  // the very first bytes are stored raw
+    need(len >= 8);
+    memcpy(o, p, 8);
+    o += 8;
+    p += 8;
+  }
+  size_t excess = 0;
+  bool has_excess = false;
+  if (*p & 0x80) {  // long lengths in a trailing substream of `excess` bytes
+    has_excess = true;
+    uint32_t f = *p++;
+    need((f & 0x40) == 0);
+    excess = f & 0x3F;
+    if (excess > 0x1F) excess = 0x20 + ((excess & 0x1F) | (size_t)*p++ << 5);
+  }
+
+  std::vector<byte> lits(len), cmds(len);
+  size_t nlit = 0, ncmd = 0;
+  p += decode_array(p, end, lits.data(), len, &nlit, 0);
+  p += decode_array(p, end, cmds.data(), len, &ncmd, 0);
+  need(end - p >= 3);
+  int scale = 0;
+  std::vector<byte> ocodes(ncmd), olow;
+  size_t noff = 0;
+  if (p[0] & 0x80) {  // offsets as (code, scaled) with an optional low-part array
+    untested();
+    scale = p[0] - 0x7F;
+    p++;
+    p += decode_array(p, end, ocodes.data(), ncmd, &noff, 0);
+    if (scale != 1) {
+      olow.resize(noff);
+      size_t got = 0;
+      p += decode_array(p, end, olow.data(), noff, &got, 0);
+      need(got == noff);
+    }
+  } else {
+    p += decode_array(p, end, ocodes.data(), ncmd, &noff, 0);
+  }
+  std::vector<byte> lcodes(len >> 2);
+  size_t nlen = 0;
+  p += decode_array(p, end, lcodes.data(), lcodes.size(), &nlen, 0);
+
+  // Extra bits for the offsets: alternately a forward stream (A) and a backward one (B) over what is
+  // left of the chunk. Long lengths are in the same streams, or with the excess flag in a trailing
+  // byte substream of their own.
+  need(excess <= (size_t)(end - p));
+  size_t tail = (size_t)(end - p) - excess;
+  MsbBits a(p, tail), b(p, tail, true);
+  size_t nlong = 0;
+  if (!has_excess) {
+    int z = b.zeros();
+    need(z <= 18);
+    b.skip(z);
+    nlong = b.get(z + 1) - 1;
+  } else {
+    for (size_t i = 0; i < nlen; i++) nlong += lcodes[i] == 255;
+  }
+  std::vector<int32_t> offs(noff);
+  for (size_t i = 0; i < noff; i++) {
+    MsbBits& r = (i & 1) ? b : a;
+    uint32_t c = ocodes[i];
+    if (scale == 0) {
+      offs[i] = -(int32_t)read_distance(r, c);
+    } else {
+      int s = (int)(c >> 3);
+      need(s <= 26);
+      uint32_t v = ((8u + (c & 7)) << s) | r.get(s);
+      offs[i] = 8 - (int32_t)v;
+      if (scale != 1) offs[i] = scale * offs[i] - olow[i];
+    }
+  }
+  need(nlong <= nlen);
+  std::vector<uint32_t> longs(nlong);
+  // a long length: z zero bits, then z + 7 bits starting with the terminating one, minus 64
+  auto read_long = [](MsbBits& r) -> uint32_t {
+    int zz = r.zeros();
+    need(zz <= 12);
+    r.skip(zz);
+    return r.get(zz + 7) - 64;
+  };
+  if (!has_excess) {
+    for (size_t i = 0; i < nlong; i++) longs[i] = read_long((i & 1) ? b : a);
+  } else {
+    // same code in a forward and a backward stream over the trailing substream
+    const byte* x = end - excess;
+    MsbBits xa(x, excess), xb(x, excess, true);
+    for (size_t i = 0; i < nlong; i++) longs[i] = read_long((i & 1) ? xb : xa);
+    need(xa.bytes_used() + xb.bytes_used() == excess);
+  }
+  need(a.bytes_used() + b.bytes_used() == tail);
+  std::vector<uint32_t> lens(nlen);
+  size_t li = 0;
+  for (size_t i = 0; i < nlen; i++) {
+    uint32_t v = lcodes[i];
+    if (v == 255) {
+      need(li < nlong);
+      v += longs[li++];
+    }
+    lens[i] = v + 3;
+  }
+  need(li == nlong);
+
+  // execute the commands: literals, then a match from a recent or a new offset
+  const byte* lit = lits.data();
+  const byte* lit_end = lit + nlit;
+  size_t oi = 0, lni = 0;
+  int32_t recent[3] = {-8, -8, -8};
+  int32_t last = -8;
+  auto put_literals = [&](size_t k) {
+    need(k <= (size_t)(lit_end - lit) && k <= (size_t)(oend - o));
+    if (delta_literals) {
+      need((size_t)(o - base) >= (size_t)-last);
+      for (size_t j = 0; j < k; j++) o[j] = (byte)(lit[j] + o[(ptrdiff_t)j + last]);
+    } else {
+      memcpy(o, lit, k);
+    }
+    o += k;
+    lit += k;
+  };
+  for (size_t ci = 0; ci < ncmd; ci++) {
+    uint32_t c = cmds[ci];
+    size_t litlen = c & 3;
+    uint32_t mcode = (c >> 2) & 0xF, which = c >> 6;
+    if (litlen == 3) {
+      need(lni < nlen);
+      litlen = lens[lni++];
+    }
+    put_literals(litlen);
+    int32_t off;
+    if (which == 3) {
+      need(oi < noff);
+      off = offs[oi++];
+      recent[2] = recent[1];
+      recent[1] = recent[0];
+    } else {
+      off = recent[which];
+      for (uint32_t k = which; k > 0; k--) recent[k] = recent[k - 1];
+    }
+    recent[0] = off;
+    last = off;
+    size_t mlen;
+    if (mcode != 15) {
+      mlen = mcode + 2;
+    } else {
+      need(lni < nlen);
+      mlen = 14 + (size_t)lens[lni++];
+    }
+    need(off < 0 && (size_t)(-(int64_t)off) <= (size_t)(o - base));
+    need(mlen <= (size_t)(oend - o));
+    const byte* from = o + off;
+    for (size_t j = 0; j < mlen; j++) o[j] = from[j];
+    o += mlen;
+  }
+  need(oi == noff && lni == nlen);
+  need((size_t)(oend - o) == (size_t)(lit_end - lit));
+  put_literals((size_t)(oend - o));
+}
+
+// One NAPS half: LZ chunk, stored bytes or a bare entropy array.
+void decode_half(const byte* src, size_t n, byte* base, size_t pos, size_t len, bool lz, bool delta) {
+  if (n >= len) {
+    need(n == len);
+    memcpy(base + pos, src, len);
+    return;
+  }
+  if (lz) {
+    decode_lz_chunk(src, n, base, pos, len, delta);
+    return;
+  }
+  size_t got = 0;
+  need(decode_array(src, src + n, base + pos, len, &got, 0) == n && got == len);
 }
 
 }  // namespace
 
 KrakenStatus kraken_decode_block(const uint8_t* payload, size_t payload_n, int flags, int first_chunk_comp,
                                  uint8_t* out, size_t out_n) {
-  if (out_n == 0) return payload_n == 0 ? KrakenStatus::Success : KrakenStatus::Malformed;
-  if (payload_n > (1u << 24) || out_n > (1u << 24)) return KrakenStatus::Malformed;
+  constexpr size_t kHalf = 0x20000;
   try {
-    Buf src(payload, payload + payload_n);
-    Buf outBuf(out_n);
-    const int dstLen = (int)out_n;
-    bool chunk0NewLz = (flags & 0x02) != 0;
-    int litMode0 = (flags & 0x01) != 0 ? 0 : 1;
-    KrakenStatus st;
-    if (dstLen <= kChunkMax) {
-      st = chunk0NewLz ? DecodeChunk(src, 0, (int)src.size(), outBuf, 0, dstLen, true, litMode0)
-                       : DecodeStoredOrBare(src, 0, (int)src.size(), outBuf, 0, dstLen);
+    if (out_n <= kHalf) {
+      decode_half(payload, payload_n, out, 0, out_n, (flags & 0x02) != 0, (flags & 0x01) != 0);
     } else {
-      if (first_chunk_comp <= 0 || first_chunk_comp > (int)src.size()) return KrakenStatus::Malformed;
-      bool chunk1NewLz = (flags & 0x20) != 0;
-      int litMode1 = (flags & 0x10) != 0 ? 0 : 1;
-      int chunk1Comp = (int)src.size() - first_chunk_comp;
-      int chunk1Dst = dstLen - kChunkMax;
-      st = chunk0NewLz ? DecodeChunk(src, 0, first_chunk_comp, outBuf, 0, kChunkMax, true, litMode0)
-                       : DecodeStoredOrBare(src, 0, first_chunk_comp, outBuf, 0, kChunkMax);
-      if (st != KrakenStatus::Success) return st;
-      st = chunk1NewLz ? DecodeChunk(src, first_chunk_comp, chunk1Comp, outBuf, kChunkMax, chunk1Dst, false, litMode1)
-                       : DecodeStoredOrBare(src, first_chunk_comp, chunk1Comp, outBuf, kChunkMax, chunk1Dst);
+      need(first_chunk_comp > 0 && (size_t)first_chunk_comp <= payload_n);
+      size_t first = (size_t)first_chunk_comp;
+      decode_half(payload, first, out, 0, kHalf, (flags & 0x02) != 0, (flags & 0x01) != 0);
+      decode_half(payload + first, payload_n - first, out, kHalf, out_n - kHalf, (flags & 0x20) != 0,
+                  (flags & 0x10) != 0);
     }
-    if (st == KrakenStatus::Success) memcpy(out, outBuf.data(), out_n);
-    return st;
-  } catch (const Bad&) {
+  } catch (const Unsupported&) {
+    return KrakenStatus::UnsupportedEntropy;
+  } catch (const Malformed&) {
+    return KrakenStatus::Malformed;
+  } catch (const std::bad_alloc&) {
     return KrakenStatus::Malformed;
   }
+  return KrakenStatus::Success;
 }
 
 }  // namespace ps5

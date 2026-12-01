@@ -1,9 +1,10 @@
 # PS5 "nwonly" inner images: NAPS layout and Kraken spans
 
-Code: `src/naps.cpp` (layout + plan + random access) and `src/kraken.cpp` (decoder). Both are C++ translations of
-LibProsperoPKG's `ProsperoNapsLayout` / `ProsperoNapsImage` / `KrakenDecoder` from the public branch
-`feature/full-ppr-pkg-roundtrip` (GPL-3.0). The decoder there is itself an index-based translation of the ooz
-decompressor.
+Code: `src/naps.cpp` (layout + plan + random access) and `src/kraken.cpp` (decoder).
+- `naps.cpp` is a C++ translation of LibProsperoPKG's `ProsperoNapsLayout` / `ProsperoNapsImage` from the public
+  branch `feature/full-ppr-pkg-roundtrip` (GPL-3.0).
+- `kraken.cpp` is a newer, separately written decoder (GPL-2.0-or-later); see [kraken.md](kraken.md). It
+  replaced a translation of the same branch's `KrakenDecoder`, which was itself derived from ooz.
 
 **Which code works:** LibProsperoPKG's `main` branch has an older, *modeled* NAPS parser. On a real 216 GB
 package it produced nonsense: uniformly spread "predictor" values and non-aligned file offsets. Its extractor
@@ -111,8 +112,8 @@ index other than `numShufflePatterns` (the "none" sentinel), are rejected.
 - Then the literal, command, offset (optionally a two-table scaled form) and literal-length arrays.
 - Then a dual forward/backward bitstream for offsets and long lengths.
 - Entropy arrays of type 0 (raw) and 2/4 (Huffman: one or two cores, three streams each, old or new
-  code-length transmission) are supported. Types 1 (TANS), 3 (RLE) and 5 (recursive) are rejected; none were
-  seen.
+  code-length transmission) are supported. Types 1 (TANS), 3 (RLE) and 5 (recursive) are refused by default;
+  none were seen. Details in [kraken.md](kraken.md).
 
 On the real package, 64 spans decoded, including the whole 3.6 MB metadata file. Extracted files were also
 checked: `sce_sys/param.json` from the inner image is byte-identical to the separately stored CNT entry, and

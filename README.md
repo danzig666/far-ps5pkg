@@ -93,8 +93,8 @@ Set `PS5IMG_DLL=<path>\ps5pkg.format` to run it through the DLL exports, as ArcL
 - LibOrbisPkg-built PS4 fake PKGs extract byte-identical; a LibProsperoPKG debug PKG and a real 216 GB PS5
   fpkg open; its game files extract (param.json matches the package copy, eboot.bin is a valid SELF).
 
-Not tested on a console. The PS5 package reader (`src/naps.*`, `src/kraken.*`) translates GPL-3 code from
-LibProsperoPKG (drakmor, branch `feature/full-ppr-pkg-roundtrip`, itself derived from ooz), so the plugin as a
-whole is GPL-3.0-or-later. Reference implementations (MkPFS GPL-3, UFS2Tool BSD-2, LibOrbisPkg LGPL-3,
+Not tested on a console. The NAPS layer (`src/naps.*`) translates GPL-3 code from LibProsperoPKG (drakmor,
+branch `feature/full-ppr-pkg-roundtrip`), so the plugin as a whole is GPL-3.0-or-later. The Kraken decoder
+(`src/kraken.*`) is a separately written GPL-2.0-or-later implementation ([docs/kraken.md](docs/kraken.md)). Reference implementations (MkPFS GPL-3, UFS2Tool BSD-2, LibOrbisPkg LGPL-3,
 LibProsperoPKG GPL-3) were used as format documentation; `third_party/` holds 7-Zip interface headers (LGPL)
 and miniz (MIT).
