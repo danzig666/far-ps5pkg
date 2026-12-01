@@ -112,9 +112,11 @@ class MsbBits {
     win_ <<= k;
     have_ -= k;
   }
-  uint32_t get(int k) {
-    uint32_t v = peek(k);
-    skip(k);
+  uint32_t get(int k) {  // k <= 32
+    refill();
+    uint32_t v = k ? (uint32_t)(win_ >> (64 - k)) : 0;
+    win_ <<= k;
+    have_ -= k;
     return v;
   }
   bool bit() { return get(1) != 0; }
@@ -468,7 +470,6 @@ void decode_huffman(const byte* p, size_t n, byte* out, size_t outn, int halves)
     need(end - q >= 3);
     size_t a_len = rd16le(q);
     huffman_streams(t, q + 2, end, a_len, out, outn);
-    return;
   } else {
     need(end - q >= 6);
     size_t first_len = rd24le(q);
@@ -922,12 +923,18 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
     for (size_t i = 0; i < nlen; i++) nlong += lcodes[i] == 255;
   }
   std::vector<int32_t> offs(noff);
-  for (size_t i = 0; i < noff; i++) {
+  if (scale == 0) {
+    size_t i = 0;
+    for (; i + 2 <= noff; i += 2) {
+      offs[i] = -(int32_t)read_distance(a, ocodes[i]);
+      offs[i + 1] = -(int32_t)read_distance(b, ocodes[i + 1]);
+    }
+    if (i < noff) offs[i] = -(int32_t)read_distance(a, ocodes[i]);
+  }
+  for (size_t i = 0; scale != 0 && i < noff; i++) {
     MsbBits& r = (i & 1) ? b : a;
     uint32_t c = ocodes[i];
-    if (scale == 0) {
-      offs[i] = -(int32_t)read_distance(r, c);
-    } else {
+    {
       int s = (int)(c >> 3);
       need(s <= 26);
       uint32_t v = ((8u + (c & 7)) << s) | r.get(s);
