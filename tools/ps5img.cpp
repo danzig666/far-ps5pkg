@@ -6,7 +6,7 @@
 //   ps5img t <image>                       read every file (integrity test)
 //   ps5img c [fmt] <image> <srcdir> [-label=X] [-free=MiB] [-inner=exfat|ufs2|pfs] [-x=N] [-store]
 //   ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=N]
-//            [-chunks=N] [-verify] [-keep] [-force]
+//            [-chunks=N] [-keystone=keep|new] [-verify] [-keep] [-force]
 //                                          PS5 fake package, built by Sony's Publishing Tools
 //   ps5img a <image> <srcdir> [dest/]      add / replace files
 //   ps5img d <image> <path>...             delete files or directories
@@ -341,7 +341,7 @@ int wmain(int argc, wchar_t** argv) {
             "  ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir> [-label=X] [-free=MiB] [-inner=exfat|ufs2|pfs] "
             "[-x=level] [-store]\n"
             "  ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=0-9] "
-            "[-chunks=N] [-verify] [-keep] [-force]\n  ps5img a <image> <srcdir> [destdir]\n  ps5img d <image> <path>...\n");
+            "[-chunks=N] [-keystone=keep|new] [-verify] [-keep] [-force]\n  ps5img a <image> <srcdir> [destdir]\n  ps5img d <image> <path>...\n");
     return 2;
   }
   std::wstring cmd = argv[1];

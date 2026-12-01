@@ -92,7 +92,7 @@ ps5img x <image> <outdir> [path...] extract (optionally only some paths)
 ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir> [-label=X] [-free=MiB] [-inner=..] [-x=N] [-store]   (format from the extension if omitted)
 ps5img a <image> <srcdir> [destdir] add / replace
 ps5img d <image> <path>...          delete
-ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=0-9] [-chunks=N] [-verify] [-keep] [-force]
+ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=0-9] [-chunks=N] [-keystone=keep|new] [-verify] [-keep] [-force]
 ```
 Set `PS5IMG_DLL=<path>\ps5pkg.format` to run it through the DLL exports, as ArcLite does.
 
@@ -108,7 +108,8 @@ What it does with the folder (which is never changed):
 - every file goes into PlayGo chunk 0, except files Publishing Tools generates itself or refuses
   (`sce_sys/` `pfs-version.dat`, `playgo-*.dat`, `imagedigs.dat`, `license.*`, `about/`, `*.dds`, …, and
   `sce_suppl/`, `sce_sc/`, `playgo-languages/`); it lists what it left out;
-- `sce_sys/keystone` is made new for the passcode (`ks_create`); the default passcode is 32 zeros;
+- the folder's own 96-byte `sce_sys/keystone` is used; without one, or with `-keystone=new`, a keystone is
+  made for the passcode (`ks_create`); the default passcode is 32 zeros;
 - `sce_sys/param.json` goes in with `applicationDrmType` `standard` and an `attributePub` (size class)
   chosen from the folder size, as the SDK 2.79 tools expect;
 - `sce_sys/playgo-scenario.json` is used when present, otherwise one default scenario; each chunk
@@ -118,13 +119,19 @@ What it does with the folder (which is never changed):
   deleted afterwards (`-keep` keeps them). Publishing Tools also writes `<out.pkg>.naps_metric.json`.
 
 `-level` is the Kraken compression level (Publishing Tools' default is 7), `-chunks` the PlayGo chunk
-count (default 100), `-verify` runs `img_verify` with format and integrity checks afterwards, and `-force`
-replaces an existing package.
+count (default 100), `-verify` runs `img_verify` with format and integrity checks afterwards (its
+result is printed; ps5img still exits 0, since homebrew normally fails some content checks), and
+`-force` replaces an existing package.
 
 Limits: application packages only (no patches or add-ons). Icons must already be PNG: `icon0`, `pic0` and
 `pic1` 8-bit RGB, `pic2` 8-bit RGBA (no DDS conversion). Publishing Tools accepts only ASCII file names
 without `< > ; %` or `..`, and source paths under 260 characters; ps5img checks this first and lists the
 offending files. Non-ASCII folder names on the way to the game folder are passed as short (8.3) paths.
+
+Tested with the `prospero-pub-cmd.exe` 2.79 of the fpkg-builder toolchain on small dummy folders: the
+packages pass `img_verify`'s integrity checks and read back byte-identical. A stock (unpatched) SDK tool has
+not been tried. The project rules follow `create-gp5-from-folder.py` of
+[tsuramatsu1/fpkg-builder](https://github.com/tsuramatsu1/fpkg-builder).
 
 ## How it was checked
 - every writable format round-trips (create, add/replace, delete) through the DLL exports;
