@@ -8,6 +8,8 @@
 //   ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=N]
 //            [-chunks=N] [-keystone=keep|new] [-verify] [-keep] [-force]
 //                                          PS5 fake package, built by Sony's Publishing Tools
+//   ps5img conv <image|pkg> <new image>  copy everything into a new .ffpfsc/.ffpfs/.ffpkg/.exfat
+//                                          (from a .pkg, the metadata goes back to sce_sys)
 //   ps5img a <image> <srcdir> [dest/]      add / replace files
 //   ps5img d <image> <path>...             delete files or directories
 //   fmt: ffpkg exfat ffpfsc ffpfs
@@ -212,6 +214,8 @@ struct UpItem {
   bool new_props = true;
   std::wstring path;  // archive path
   std::wstring src;   // disk file for new data
+  IInArchiveGetStream* from_arc = nullptr;  // or this item of another open image (conv)
+  UInt32 from_index = 0;
   bool dir = false;
   u64 size = 0, mtime = 0;
 };
@@ -252,6 +256,14 @@ class UpdateCb : public IArchiveUpdateCallback, public CMyUnknownImp {
     *s = nullptr;
     const auto& it = items[i];
     if (it.dir || it.from_old) return S_OK;
+    if (it.from_arc) {
+      HRESULT hr = it.from_arc->GetStream(it.from_index, s);
+      if (hr != S_OK || !*s) {
+        fprintf(stderr, "\ncannot read %ls from the source image\n", it.path.c_str());
+        return E_FAIL;
+      }
+      return S_OK;
+    }
     auto* fs = new FileStream;
     CMyComPtr<IInStream> st = fs;
     if (!fs->open_read(it.src)) return HRESULT_FROM_WIN32(GetLastError());
@@ -341,7 +353,8 @@ int wmain(int argc, wchar_t** argv) {
             "  ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir> [-label=X] [-free=MiB] [-inner=exfat|ufs2|pfs] "
             "[-x=level] [-store]\n"
             "  ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=0-9] "
-            "[-chunks=N] [-keystone=keep|new] [-verify] [-keep] [-force]\n  ps5img a <image> <srcdir> [destdir]\n  ps5img d <image> <path>...\n");
+            "[-chunks=N] [-keystone=keep|new] [-verify] [-keep] [-force]\n"
+            "  ps5img conv <image or .pkg> <new .ffpfsc|.ffpfs|.ffpkg|.exfat> [-dry] [options of c]\n  ps5img a <image> <srcdir> [destdir]\n  ps5img d <image> <path>...\n");
     return 2;
   }
   std::wstring cmd = argv[1];
@@ -424,6 +437,101 @@ int wmain(int argc, wchar_t** argv) {
     CMyComPtr<IArchiveUpdateCallback> c = cb;
     scan_dir(argv[a + 1], L"", cb->items);
     return run_update(argv[a], (unsigned)fmt, nullptr, cb, parse_opts(argc, argv, a + 2));
+  }
+  if (cmd == L"conv") {
+    // ps5img conv <source image> <new image> [opts]: copies every file into a new image of the format
+    // the new image's extension names, straight from the source (no temporary folder). From a package,
+    // the metadata entries a game dump keeps in sce_sys (param.json, icons, pic*, nptitle.dat, playgo-*,
+    // trophy2/, uds/, licence files, ...) go back to sce_sys; package-only entries are left out.
+    if (argc < 4) die("usage: ps5img conv <source image or .pkg> <new .ffpfsc|.ffpfs|.ffpkg|.exfat> [options of c]");
+    std::wstring target = argv[3];
+    auto dot = target.find_last_of(L'.');
+    std::wstring ext = dot == std::wstring::npos ? L"" : target.substr(dot + 1);
+    int fmt = -1;
+    for (unsigned i = 0; i < kFmtCount; i++)
+      if (_wcsicmp(ext.c_str(), kFmtNames[i]) == 0) fmt = (int)i;
+    if (_wcsicmp(ext.c_str(), L"pfs") == 0) fmt = kFmtPfs;
+    if (fmt < 0 || fmt == kFmtPkg) die("the new image must be .ffpfsc, .ffpfs, .ffpkg or .exfat");
+    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) die("%ls already exists", target.c_str());
+    Opened o;
+    if (!open_image(argv[2], o)) die("not a supported image: %ls", argv[2]);
+    CMyComPtr<IInArchiveGetStream> gs;
+    if (o.arc->QueryInterface(IID_IInArchiveGetStream, (void**)&gs) != S_OK) die("the source cannot be read file by file");
+    UInt32 n = 0;
+    o.arc->GetNumberOfItems(&n);
+    const bool pkg = o.fmt == kFmtPkg;
+    auto lower = [](std::wstring s) {
+      CharLowerBuffW(s.data(), (DWORD)s.size());
+      return s;
+    };
+    auto* cb = new UpdateCb;
+    CMyComPtr<IArchiveUpdateCallback> c = cb;
+    std::map<std::wstring, bool> have;
+    size_t to_sys = 0, left = 0, shadowed = 0;
+    u64 bytes = 0;
+    auto add = [&](UInt32 i, const std::wstring& path) {
+      std::wstring key = lower(path);
+      bool d = prop_flag(o.arc, i, kpidIsDir);
+      if (have.count(key)) {
+        if (!d) shadowed++;
+        return;
+      }
+      have[key] = true;
+      UpItem it;
+      it.path = path;
+      it.dir = d;
+      it.size = d ? 0 : prop_num(o.arc, i, kpidSize);
+      it.mtime = prop_ft(o.arc, i, kpidMTime);
+      if (!d) {
+        it.from_arc = gs;
+        it.from_index = i;
+        bytes += it.size;
+      }
+      cb->items.push_back(it);
+    };
+    const std::wstring meta = L"pkg_metadata/";
+    for (int pass = 0; pass < 2; pass++) {
+      for (UInt32 i = 0; i < n; i++) {
+        std::wstring p = prop_string(o.arc, i, kpidPath);
+        std::replace(p.begin(), p.end(), L'\\', L'/');
+        bool is_meta = pkg && (lower(p) + L"/").rfind(meta, 0) == 0;
+        if (pass == 0) {
+          if (!is_meta) add(i, p);
+          continue;
+        }
+        if (!is_meta) continue;
+        std::wstring rest = p.size() > meta.size() ? p.substr(meta.size()) : L"";
+        if (rest.empty()) continue;
+        std::wstring leaf = rest.substr(rest.find_last_of(L'/') == std::wstring::npos ? 0 : rest.find_last_of(L'/') + 1);
+        std::wstring lr = lower(rest);
+        if (leaf[0] == L'.' || lr == L"fih_header.bin" || lr == L"cnt_header.bin" || lr == L"imagedigs.dat") {
+          if (!prop_flag(o.arc, i, kpidIsDir)) {
+            printf("left out: %ls (package only)\n", p.c_str());
+            left++;
+          }
+          continue;
+        }
+        if (!prop_flag(o.arc, i, kpidIsDir)) to_sys++;
+        add(i, L"sce_sys/" + rest);
+      }
+    }
+    size_t files = 0;
+    for (auto& it : cb->items) files += it.dir ? 0 : 1;
+    printf("%zu files, %llu bytes", files, (unsigned long long)bytes);
+    if (pkg) printf("; %zu package metadata files into sce_sys, %zu left out, %zu already in the image", to_sys, left, shadowed);
+    printf("\n");
+    auto opts = parse_opts(argc, argv, 4);
+    bool dry = false;
+    for (auto k = opts.begin(); k != opts.end();)
+      if (k->first == L"dry") { dry = true; k = opts.erase(k); } else ++k;
+    if (dry) {
+      for (auto& it : cb->items)
+        if (!it.dir) printf("%14llu  %ls\n", (unsigned long long)it.size, it.path.c_str());
+      return 0;
+    }
+    int rc = run_update(target, (unsigned)fmt, nullptr, cb, opts);
+    if (rc == 0) printf("wrote %ls\n", target.c_str());
+    return rc;
   }
   if (cmd == L"a" || cmd == L"d") {
     Opened o;

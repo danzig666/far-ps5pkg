@@ -93,8 +93,21 @@ ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir> [-label=X] [-free=MiB] [-in
 ps5img a <image> <srcdir> [destdir] add / replace
 ps5img d <image> <path>...          delete
 ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=0-9] [-chunks=N] [-keystone=keep|new] [-verify] [-keep] [-force]
+ps5img conv <image or .pkg> <new .ffpfsc|.ffpfs|.ffpkg|.exfat> [-dry] [options of c]
 ```
 Set `PS5IMG_DLL=<path>\ps5pkg.format` to run it through the DLL exports, as ArcLite does.
+
+### Converting: `ps5img conv`
+
+`ps5img conv game.pkg game.ffpfsc` copies every file of a package or image into a new image, reading
+straight from the source: no temporary folder, so it needs only the new image's space. The new image's
+extension sets the format; the options of `ps5img c` apply (e.g. `-inner=ufs2` for `.ffpfsc`).
+
+From a `.pkg`, the files a game dump keeps in `sce_sys` but a package stores as metadata entries
+(`param.json`, `icon0`/`pic*` PNG and DDS, `snd0.at9`, `nptitle.dat`, `license.dat`/`.info`, the `playgo-*`
+tables, `trophy2\`, `uds\`, …) go back into `sce_sys`, as in a dumped game. The package-only entries are
+left out and listed: `fih_header.bin`, `cnt_header.bin`, `imagedigs.dat` and the `.digests`-style files.
+`-dry` lists what the new image would hold without writing it.
 
 ### Creating a PS5 package: `ps5img c pkg`
 
@@ -140,6 +153,9 @@ not been tried. The project rules follow `create-gp5-from-folder.py` of
   files); UFS2Tool `makefs` images (64K/64K and 32K/4K) read back;
 - LibOrbisPkg-built PS4 fake PKGs extract byte-identical; a LibProsperoPKG debug PKG and a real 216 GB PS5
   fpkg open; its game files extract (param.json matches the package copy, eboot.bin is a valid SELF);
+- `ps5img conv` from a dummy package to `.ffpfsc`, `.ffpfs`, `.ffpkg` and `.exfat` (and `.ffpfsc` to `.exfat`)
+  gives exactly the package's files, metadata in `sce_sys`; on a 38 GB PS5 fpkg `-dry` lays `sce_sys` out
+  as in a dumped game's `.ffpfsc`;
 - `ps5img c pkg` packages of small dummy folders pass Publishing Tools' `img_verify` integrity checks and
   read back byte-identical; their contents match a package built by fpkg-builder's own script.
 
