@@ -16,6 +16,7 @@
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
+#include <emmintrin.h>
 
 namespace ps5 {
 namespace {
@@ -805,6 +806,56 @@ uint32_t read_distance(MsbBits& r, uint32_t code) {
   return 0x7EFF00u + (v << 12) + r.get(12);
 }
 
+// Copies a match of mlen bytes from `from` (before o) to o. Chunks may write up to 15 bytes past the
+// match, never past oend: later output overwrites them, and nothing reads them before that.
+inline void copy_match(byte* o, const byte* from, size_t mlen, const byte* oend) {
+  const size_t dist = (size_t)(o - from);
+  size_t j = 0;
+  if (dist >= 16) {
+    for (; j < mlen && (size_t)(oend - o) - j >= 16; j += 16)
+      _mm_storeu_si128((__m128i*)(o + j), _mm_loadu_si128((const __m128i*)(from + j)));
+  } else if (dist >= 8) {
+    for (; j < mlen && (size_t)(oend - o) - j >= 8; j += 8) memcpy(o + j, from + j, 8);
+  }
+  for (; j < mlen; j++) o[j] = from[j];
+}
+
+// Copies k literal bytes; lit has 16 readable bytes past k. Like copy_match, chunks may write past
+// the run but never past oend.
+inline void copy_literals(byte* o, const byte* lit, size_t k, const byte* oend) {
+  size_t j = 0;
+  for (; j < k && (size_t)(oend - o) - j >= 16; j += 16)
+    _mm_storeu_si128((__m128i*)(o + j), _mm_loadu_si128((const __m128i*)(lit + j)));
+  for (; j < k; j++) o[j] = lit[j];
+}
+
+// o[j] = lit[j] + o[j + last] for k bytes ("sub" literals); last <= -8; lit has 16 readable bytes
+// past k. Short runs are done in one 8-byte step when the output has room.
+inline void add_literals(byte* o, const byte* lit, size_t k, ptrdiff_t last, const byte* oend) {
+  if (k <= 8 && (size_t)(oend - o) >= 8) {
+    __m128i a = _mm_loadl_epi64((const __m128i*)lit);
+    __m128i b = _mm_loadl_epi64((const __m128i*)(o + last));
+    _mm_storel_epi64((__m128i*)o, _mm_add_epi8(a, b));
+    return;
+  }
+  size_t j = 0;
+  if (last <= -16) {
+    for (; j + 16 <= k; j += 16) {
+      __m128i a = _mm_loadu_si128((const __m128i*)(lit + j));
+      __m128i b = _mm_loadu_si128((const __m128i*)(o + j + last));
+      _mm_storeu_si128((__m128i*)(o + j), _mm_add_epi8(a, b));
+    }
+  }
+  if (last <= -8) {
+    for (; j + 8 <= k; j += 8) {
+      __m128i a = _mm_loadl_epi64((const __m128i*)(lit + j));
+      __m128i b = _mm_loadl_epi64((const __m128i*)(o + j + last));
+      _mm_storel_epi64((__m128i*)(o + j), _mm_add_epi8(a, b));
+    }
+  }
+  for (; j < k; j++) o[j] = (byte)(lit[j] + o[(ptrdiff_t)j + last]);
+}
+
 // Decodes one LZ chunk of `len` bytes at base[pos]. Matches may reach back to base[0].
 void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t len, bool delta_literals) {
   const byte* p = src;
@@ -828,7 +879,8 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
     if (excess > 0x1F) excess = 0x20 + ((excess & 0x1F) | (size_t)*p++ << 5);
   }
 
-  std::vector<byte> lits(len), cmds(len);
+  // 16 spare bytes after the literals let short literal runs be copied in one 16-byte chunk
+  std::vector<byte> lits(len + 16), cmds(len);
   size_t nlit = 0, ncmd = 0;
   p += decode_array(p, end, lits.data(), len, &nlit, 0);
   p += decode_array(p, end, cmds.data(), len, &ncmd, 0);
@@ -924,9 +976,9 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
     need(k <= (size_t)(lit_end - lit) && k <= (size_t)(oend - o));
     if (delta_literals) {
       need((size_t)(o - base) >= (size_t)-last);
-      for (size_t j = 0; j < k; j++) o[j] = (byte)(lit[j] + o[(ptrdiff_t)j + last]);
+      add_literals(o, lit, k, last, oend);
     } else {
-      memcpy(o, lit, k);
+      copy_literals(o, lit, k, oend);
     }
     o += k;
     lit += k;
@@ -961,8 +1013,7 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
     }
     need(off < 0 && (size_t)(-(int64_t)off) <= (size_t)(o - base));
     need(mlen <= (size_t)(oend - o));
-    const byte* from = o + off;
-    for (size_t j = 0; j < mlen; j++) o[j] = from[j];
+    copy_match(o, o + off, mlen, oend);
     o += mlen;
   }
   need(oi == noff && lni == nlen);
