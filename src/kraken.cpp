@@ -22,6 +22,7 @@ namespace {
 
 using byte = uint8_t;
 
+
 struct Malformed {};
 struct Unsupported {};
 
@@ -58,40 +59,57 @@ inline uint32_t rd32be(const byte* p) { return (uint32_t)p[0] << 24 | rd24be(p +
 
 inline int unzigzag(uint32_t v) { return (int)(v >> 1) ^ -(int)(v & 1); }
 
+inline uint64_t load64le(const byte* p) {
+  uint64_t v;
+  memcpy(&v, p, 8);
+  return v;
+}
+inline uint64_t bswap64(uint64_t v) {
+#if defined(_MSC_VER)
+  return _byteswap_uint64(v);
+#else
+  return __builtin_bswap64(v);
+#endif
+}
+
 // ---------------------------------------------------------------------------------------------
 // Bit readers. Both take bytes either from the start of a range upwards ("forward") or from its
 // end downwards ("backward"). Reading beyond the range yields zero bits; callers check how many
 // bytes a stream actually used once they are done with it.
+//
+// The window holds `have_` counted bits; refill() tops it up to at least 57 with one 8-byte load
+// while 8 bytes of the range are left, and byte by byte near its end. Bits loaded beyond the
+// counted ones are real data of the next byte, so loading them again later changes nothing.
 
-class ByteFeed {
- public:
-  ByteFeed(const byte* p, size_t n, bool backward) : p_(p), n_(n), back_(backward) {}
-  byte next() {
-    size_t i = pos_++;
-    if (i >= n_) return 0;
-    return back_ ? p_[n_ - 1 - i] : p_[i];
-  }
-
- private:
-  const byte* p_;
-  size_t n_;
-  bool back_;
-  size_t pos_ = 0;
-};
-
-// Most significant bit of each byte first.
+// Most significant bit of each byte first; counted bits are at the top of the window.
 class MsbBits {
  public:
-  MsbBits(const byte* p, size_t n, bool backward = false) : feed_(p, n, backward) {}
+  MsbBits(const byte* p, size_t n, bool backward = false) : p_(p), n_(n), back_(backward) {}
+  void refill() {
+    if (have_ > 56) return;
+    if (taken_ + 8 <= n_) {
+      uint64_t v = back_ ? load64le(p_ + n_ - taken_ - 8) : bswap64(load64le(p_ + taken_));
+      win_ |= v >> have_;
+      int k = (63 - have_) >> 3;
+      taken_ += (size_t)k;
+      have_ += 8 * k;
+      return;
+    }
+    while (have_ <= 56) {
+      uint64_t b = taken_ < n_ ? (back_ ? p_[n_ - 1 - taken_] : p_[taken_]) : 0;
+      taken_++;
+      win_ |= b << (56 - have_);
+      have_ += 8;
+    }
+  }
   uint32_t peek(int k) {  // k <= 32
-    fill();
+    refill();
     return k ? (uint32_t)(win_ >> (64 - k)) : 0;
   }
-  void skip(int k) {
-    fill();
-    win_ = k ? win_ << k : win_;
+  void skip(int k) {  // k <= 32
+    refill();
+    win_ <<= k;
     have_ -= k;
-    used_ += (uint64_t)k;
   }
   uint32_t get(int k) {
     uint32_t v = peek(k);
@@ -101,7 +119,7 @@ class MsbBits {
   bool bit() { return get(1) != 0; }
   // Zero bits before the next set bit (looks at least 57 bits ahead).
   int zeros() {
-    fill();
+    refill();
     return win_ ? clz64(win_) : 64;
   }
   // A run of zero bits ended by a one bit; returns the run length.
@@ -118,53 +136,66 @@ class MsbBits {
       need(total < (1u << 20));
     }
   }
-  size_t bytes_used() const { return (size_t)((used_ + 7) >> 3); }
+  size_t bytes_used() const { return (size_t)((taken_ * 8 - (uint64_t)have_ + 7) >> 3); }
 
  private:
-  void fill() {
+  const byte* p_;
+  size_t n_;
+  bool back_;
+  size_t taken_ = 0;
+  uint64_t win_ = 0;
+  int have_ = 0;
+};
+
+// Least significant bit of each byte first; counted bits are at the bottom of the window.
+class LsbBits {
+ public:
+  LsbBits(const byte* p, size_t n, bool backward = false) : p_(p), n_(n), back_(backward) {}
+  void refill() {
+    if (have_ > 56) return;
+    if (taken_ + 8 <= n_) {
+      uint64_t v = back_ ? bswap64(load64le(p_ + n_ - taken_ - 8)) : load64le(p_ + taken_);
+      win_ |= v << have_;
+      int k = (63 - have_) >> 3;
+      taken_ += (size_t)k;
+      have_ += 8 * k;
+      return;
+    }
     while (have_ <= 56) {
-      win_ |= (uint64_t)feed_.next() << (56 - have_);
+      uint64_t b = taken_ < n_ ? (back_ ? p_[n_ - 1 - taken_] : p_[taken_]) : 0;
+      taken_++;
+      win_ |= b << have_;
       have_ += 8;
     }
   }
-  ByteFeed feed_;
-  uint64_t win_ = 0;
-  int have_ = 0;
-  uint64_t used_ = 0;
-};
-
-// Least significant bit of each byte first.
-class LsbBits {
- public:
-  LsbBits(const byte* p, size_t n, bool backward = false) : feed_(p, n, backward) {}
+  // Without refilling: the caller refilled and stays within the 57 bits that guarantees.
+  uint64_t bits() const { return win_; }
+  void drop(int k) {
+    win_ >>= k;
+    have_ -= k;
+  }
   uint32_t peek(int k) {  // k <= 32
-    fill();
+    refill();
     return (uint32_t)(win_ & ((1ull << k) - 1));
   }
   void skip(int k) {
-    fill();
-    win_ >>= k;
-    have_ -= k;
-    used_ += (uint64_t)k;
+    refill();
+    drop(k);
   }
   uint32_t get(int k) {
     uint32_t v = peek(k);
     skip(k);
     return v;
   }
-  size_t bytes_used() const { return (size_t)((used_ + 7) >> 3); }
+  size_t bytes_used() const { return (size_t)((taken_ * 8 - (uint64_t)have_ + 7) >> 3); }
 
  private:
-  void fill() {
-    while (have_ <= 56) {
-      win_ |= (uint64_t)feed_.next() << have_;
-      have_ += 8;
-    }
-  }
-  ByteFeed feed_;
+  const byte* p_;
+  size_t n_;
+  bool back_;
+  size_t taken_ = 0;
   uint64_t win_ = 0;
   int have_ = 0;
-  uint64_t used_ = 0;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -260,35 +291,48 @@ std::vector<SymRange> read_symbol_ranges(MsbBits& br, int nsym, int nvals, const
 
 // ---- Huffman arrays (types 2 and 4) ----
 
+// Lookup by the next 11 stream bits (least significant first): symbol in the low byte, code length
+// in the high byte.
 struct HuffTable {
-  byte len[2048];
-  byte sym[2048];
+  uint16_t e[2048];
 };
 
-inline uint32_t reverse11(uint32_t v) {
-  uint32_t r = 0;
-  for (int i = 0; i < 11; i++, v >>= 1) r = (r << 1) | (v & 1);
-  return r;
+// Bit reversal of 11-bit values.
+const uint16_t* reverse11_table() {
+  static const struct Rev {
+    uint16_t v[2048];
+    Rev() {
+      for (uint32_t i = 0; i < 2048; i++) {
+        uint32_t r = 0;
+        for (int b = 0; b < 11; b++) r |= ((i >> b) & 1u) << (10 - b);
+        v[i] = (uint16_t)r;
+      }
+    }
+  } rev;
+  return rev.v;
 }
 
-// Canonical code: shorter codes first, equal lengths in transmission order. Looked up by the next
-// 11 stream bits, least significant first.
+// Canonical code: shorter codes first, equal lengths in transmission order. A code of length L
+// owns 2^(11-L) consecutive slots of the MSB-first code space; in the LSB-first table those are
+// its reversed code plus every value of the remaining high bits.
 void build_huffman(const std::vector<std::pair<int, int>>& codes, HuffTable& t) {
+  uint32_t count[12] = {}, pos[12];
+  for (const auto& c : codes) count[c.second]++;
   uint32_t next = 0;
   for (int len = 1; len <= 11; len++) {
-    for (const auto& c : codes) {
-      if (c.second != len) continue;
-      uint32_t width = 1u << (11 - len);
-      need(next + width <= 2048);
-      for (uint32_t j = 0; j < width; j++) {
-        uint32_t k = reverse11(next + j);
-        t.len[k] = (byte)len;
-        t.sym[k] = (byte)c.first;
-      }
-      next += width;
-    }
+    pos[len] = next;
+    next += count[len] << (11 - len);
+    need(next <= 2048);
   }
   need(next == 2048);
+  const uint16_t* rev = reverse11_table();
+  for (const auto& c : codes) {
+    const int len = c.second;
+    const uint32_t r = rev[pos[len]];
+    pos[len] += 1u << (11 - len);
+    const uint16_t entry = (uint16_t)(c.first | len << 8);
+    for (uint32_t k = 0; k < (1u << (11 - len)); k++) t.e[r | (k << len)] = entry;
+  }
 }
 
 // Exp-Golomb style count: z zeros, then z + 2 bits starting with the terminating one.
@@ -368,16 +412,33 @@ void read_code_lengths_v2(MsbBits& br, std::vector<std::pair<int, int>>& codes) 
 
 // Three interleaved streams: A forward from the start, B backward from the end and C forward from
 // the split point; symbols go out as A, B, C, A, B, C, ...
+inline byte huff_symbol(const HuffTable& t, LsbBits& r) {
+  const uint32_t e = t.e[r.bits() & 2047];
+  r.drop((int)(e >> 8));
+  return (byte)e;
+}
+
 void huffman_streams(const HuffTable& t, const byte* p, const byte* end, size_t a_len, byte* out, size_t n) {
   need(a_len <= (size_t)(end - p));
   size_t rest = (size_t)(end - p) - a_len;
   LsbBits a(p, a_len), b(p + a_len, rest, true), c(p + a_len, rest);
-  LsbBits* order[3] = {&a, &b, &c};
-  for (size_t i = 0; i < n; i++) {
-    LsbBits& s = *order[i % 3];
-    uint32_t k = s.peek(11);
-    s.skip(t.len[k]);
-    out[i] = t.sym[k];
+  size_t i = 0;
+  // a refill leaves at least 57 bits: five symbols of at most 11 bits per stream
+  for (; i + 15 <= n; i += 15) {
+    a.refill();
+    b.refill();
+    c.refill();
+    byte* o = out + i;
+    for (int k = 0; k < 15; k += 3) {
+      o[k] = huff_symbol(t, a);
+      o[k + 1] = huff_symbol(t, b);
+      o[k + 2] = huff_symbol(t, c);
+    }
+  }
+  for (; i < n; i++) {
+    LsbBits& r = i % 3 == 0 ? a : i % 3 == 1 ? b : c;
+    r.refill();
+    out[i] = huff_symbol(t, r);
   }
   need(a.bytes_used() == a_len && b.bytes_used() + c.bytes_used() == rest);
 }
@@ -406,6 +467,7 @@ void decode_huffman(const byte* p, size_t n, byte* out, size_t outn, int halves)
     need(end - q >= 3);
     size_t a_len = rd16le(q);
     huffman_streams(t, q + 2, end, a_len, out, outn);
+    return;
   } else {
     need(end - q >= 6);
     size_t first_len = rd24le(q);

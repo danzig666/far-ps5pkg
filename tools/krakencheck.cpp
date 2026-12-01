@@ -151,12 +151,56 @@ static int hash_files(const wchar_t* pkg, std::vector<std::wstring> paths, size_
   return bad ? 1 : 0;
 }
 
+// -bench=N: reads the chosen spans into memory, then decodes them all N times on one thread with each
+// decoder in turn and reports the best round, so disk speed and other threads do not blur the result.
+static int run_bench(NapsImage& img, const std::vector<size_t>& todo, int rounds) {
+  const auto& spans = img.spans();
+  std::vector<Bytes> payloads(todo.size());
+  u64 out_total = 0;
+  for (size_t k = 0; k < todo.size(); k++) {
+    payloads[k] = img.read_stored(spans[todo[k]]);
+    out_total += spans[todo[k]].ulen;
+  }
+  printf("bench: %zu spans in memory, %.1f MB decoded per round\n", todo.size(), out_total / 1e6);
+  std::vector<u8> out(0x40000);
+  auto round = [&](bool oracle) {
+    double t0 = now_s();
+    for (size_t k = 0; k < todo.size(); k++) {
+      const auto& s = spans[todo[k]];
+      int flags = 0, first = 0;
+      NapsImage::kraken_params(s, flags, first);
+#ifdef KRAKEN_ORACLE
+      if (oracle) {
+        kraken_oracle_decode_block(payloads[k].data(), payloads[k].size(), flags, first, out.data(), s.ulen);
+        continue;
+      }
+#endif
+      (void)oracle;
+      kraken_decode_block(payloads[k].data(), payloads[k].size(), flags, first, out.data(), s.ulen);
+    }
+    return now_s() - t0;
+  };
+  double best_new = 1e30, best_old = 1e30;
+  for (int r = 0; r < rounds; r++) {
+    best_new = std::min(best_new, round(false));
+#ifdef KRAKEN_ORACLE
+    best_old = std::min(best_old, round(true));
+#endif
+  }
+  printf("new decoder: %.1f MB/s\n", out_total / 1e6 / best_new);
+#ifdef KRAKEN_ORACLE
+  printf("oracle:      %.1f MB/s\n", out_total / 1e6 / best_old);
+#endif
+  return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: krakencheck <package.pkg> [-every=N] [-threads=N] [-max=N] [-hash=<path>] [-big=N]\n");
     return 2;
   }
   size_t every = 1, maxn = SIZE_MAX, big = 0;
+  int bench = 0;
   unsigned threads = std::max(1u, std::thread::hardware_concurrency());
   std::vector<std::wstring> hash_paths;
   for (int i = 2; i < argc; i++) {
@@ -166,6 +210,7 @@ int wmain(int argc, wchar_t** argv) {
     else if (a.rfind(L"-max=", 0) == 0) maxn = (size_t)_wtoi64(a.c_str() + 5);
     else if (a.rfind(L"-hash=", 0) == 0) hash_paths.push_back(a.substr(6));
     else if (a.rfind(L"-big=", 0) == 0) big = (size_t)_wtoi64(a.c_str() + 5);
+    else if (a.rfind(L"-bench=", 0) == 0) bench = std::max(1, _wtoi(a.c_str() + 7));
   }
   try {
     if (!hash_paths.empty() || big) return hash_files(argv[1], hash_paths, big);
@@ -189,6 +234,7 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<size_t> todo;
     for (size_t k = 0; k < order.size() && todo.size() < maxn; k += every) todo.push_back(order[k]);
     printf("%zu spans, %zu Kraken, checking %zu with %u threads\n", spans.size(), order.size(), todo.size(), threads);
+    if (bench) return run_bench(*img, todo, bench);
 
     std::atomic<size_t> next{0}, done{0}, fails{0}, unsupported{0}, mismatches{0}, oracle_fails{0};
     std::atomic<uint64_t> in_bytes{0}, out_bytes{0}, t_new_us{0}, t_old_us{0};
