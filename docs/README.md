@@ -13,6 +13,7 @@ keys, and nothing here opens them.
 | [kraken.md](kraken.md) | The Kraken decoder: entropy arrays, LZ chunks, the PS5 long-length substream, how it was verified |
 | [far-arclite.md](far-arclite.md) | How Far Manager 3 / ArcLite loads external 7-Zip formats, include masks, update support, install gotchas |
 | [testing.md](testing.md) | Reference tools, how each format was cross-checked, and pitfalls found along the way |
+| [plan-pkg-layout-writer.md](plan-pkg-layout-writer.md) | Plan (not implemented): a native writer for the unsigned layout of a PS5 package, without any signing or encryption |
 
 ## Confidence markers
 

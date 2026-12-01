@@ -127,6 +127,23 @@ checked: `sce_sys/param.json` from the inner image is byte-identical to the sepa
 `eboot.bin` starts with the PS5 SELF magic `54 14 F5 EE`. Single-threaded and parallel decoding give
 identical output.
 
+## Findings reported by ProsperoPkgTool
+
+[pearlxcore/ProsperoPkgTool](https://github.com/pearlxcore/ProsperoPkgTool) (MIT, C#) documents these in its
+`ProsperoPkgTool.CompatibilityTests/README.md`. We took them from that document only, not from its code.
+Each line says whether far-ps5pkg already agrees with it.
+
+| Finding | far-ps5pkg |
+|---|---|
+| A run-base's offset is `coffsetStart256K << 18` plus the next normal entry's low 18 bits, not `tweakIdxStart << 15` | same rule (`naps.cpp`, compressed-offset pass) |
+| A stored 256 KiB span has even = odd = 1 and `clenEvenMinus1` = 131071. Its 18-bit compressed delta wraps to 0 | `delta18` turns a delta ≤ 0 into 0x40000, so the span is 256 KiB long and stored raw |
+| Zero spans use the 8- and 16-byte token forms and still advance the compressed position by that length | the compressed-offset pass adds every normal entry's `delta18`, tokens included |
+| Repeated compressed blocks can point back to the same stored bytes through a run-base | run-bases set the position directly, so a run-base pointing backwards works |
+| `numUBlocks` is a rounded page count; the exact image size is the last fidx entry. On one package the image ends 128 KiB before `numUBlocks × 256 KiB` | the image size is taken from the last fidx entry |
+| **Hidden gaps between files.** On one package, 26 gaps of exactly 256 KiB lay between files. They don't show in the 18-bit logical offsets, so summing span lengths across files puts every later file too early. Only fidx and u2c reveal them | not affected, by reading of the code: every file is placed at its own fidx offset and its first entry is found through u2c, so a gap is just a range no span covers, and it reads as zeros. **Not tested:** none of our packages has such a gap |
+
+They also report that every KDE predictor in their LibProsperoPkg 1.2.0 sample is 0, as in ours.
+
 ## Finding the inner superblock
 
 The inner image is data-first too: its metadata (superblock, inodes, dirents) is the **last** NAPS logical file.
