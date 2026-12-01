@@ -2,7 +2,7 @@
 
 ## Round trips (all formats)
 
-`ps5img` drives the handlers through the same COM interfaces ArcLite uses. With `PS5IMG_DLL` set, it loads
+[`ps5img`](https://github.com/danzig666/ps5img) drives the handlers through the same COM interfaces ArcLite uses. With `PS5IMG_DLL` set, it loads
 `ps5pkg.format` and goes through its exports exactly as ArcLite does.
 
 The test tree had:

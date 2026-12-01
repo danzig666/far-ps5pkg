@@ -1,5 +1,6 @@
 # Builds the GPL-2.0-or-later package-reading core (ps5pkg_core) and the ps5pkgx command-line tool.
-# The Far Manager / 7-Zip plugin and ps5img are built with build.cmd (MSVC) instead.
+# The Far Manager / 7-Zip plugin is built with build.cmd (MSVC) instead; the ps5img command-line tool
+# has its own repository (https://github.com/danzig666/ps5img).
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 cmake_minimum_required(VERSION 3.16)
