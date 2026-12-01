@@ -139,7 +139,9 @@ not been tried. The project rules follow `create-gp5-from-folder.py` of
 - UFS2Tool `fsck_ufs -f` passes on generated UFS2 images (single and multi cylinder group, double-indirect
   files); UFS2Tool `makefs` images (64K/64K and 32K/4K) read back;
 - LibOrbisPkg-built PS4 fake PKGs extract byte-identical; a LibProsperoPKG debug PKG and a real 216 GB PS5
-  fpkg open; its game files extract (param.json matches the package copy, eboot.bin is a valid SELF).
+  fpkg open; its game files extract (param.json matches the package copy, eboot.bin is a valid SELF);
+- `ps5img c pkg` packages of small dummy folders pass Publishing Tools' `img_verify` integrity checks and
+  read back byte-identical; their contents match a package built by fpkg-builder's own script.
 
 Not tested on a console. The plugin as a whole is GPL-3.0-or-later. The package reading core is
 GPL-2.0-or-later, so it can also be built into GPL-2.0 projects:
@@ -152,3 +154,7 @@ Define `PS5PKG_NO_ENTRY_NAMES` in such builds to leave out `src/pkg_names.inc`. 
 generated from LGPL-3 LibOrbisPkg. Reference implementations (MkPFS GPL-3, UFS2Tool BSD-2, LibOrbisPkg LGPL-3,
 LibProsperoPKG GPL-3) were used as format documentation; `third_party/` holds 7-Zip interface headers (LGPL)
 and miniz (MIT).
+
+`ps5img c pkg` (`tools/pkgmake.*`) is GPL-3.0-or-later. Its project rules (which files to leave out, the
+param.json and PlayGo handling, SELF repair, size classes) are adapted from `create-gp5-from-folder.py` of
+[tsuramatsu1/fpkg-builder](https://github.com/tsuramatsu1/fpkg-builder), which states no licence.
