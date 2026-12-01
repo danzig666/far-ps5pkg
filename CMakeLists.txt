@@ -20,11 +20,14 @@ function(ps5pkg_add_core name)
   add_library(${name} STATIC
     src/common.cpp
     src/crypto.cpp
+    src/exfat.cpp
     src/filesource.cpp
+    src/image.cpp
     src/kraken.cpp
     src/naps.cpp
     src/pfs.cpp
     src/pkg.cpp
+    src/ufs2.cpp
     third_party/miniz/miniz.c)
   target_include_directories(${name} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz)

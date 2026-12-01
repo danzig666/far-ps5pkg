@@ -1,4 +1,6 @@
 // UFS2 reader (FreeBSD FFS v2; superblock at 64 KiB).
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
 #include "ufs2.h"
 
 #include <algorithm>

@@ -72,9 +72,11 @@ Needs Visual Studio 2022 (or Build Tools) with the C++ workload:
 
 **Package-reading core:** `CMakeLists.txt` builds just the core as a static library (`ps5pkg_core`) for use
 in other programs. It needs no 7-Zip or Far interfaces and builds with MSVC or MinGW GCC.
+- **Formats:** reads PKGs and `.ffpfsc`, `.ffpfs`, `.ffpkg` (UFS2) and exFAT images. `open_image()`
+  (`src/image.h`) tells them apart by their contents.
 - **Licence:** with `-DPS5PKG_GPL2_ONLY=ON` the library is GPL-2.0-or-later throughout.
 - **`ps5pkgx`:** a small command-line tool on top of the core.
-  - `ps5pkgx l <pkg>` lists the package.
+  - `ps5pkgx l <pkg>` lists the package or image; the first line names the detected format.
   - `ps5pkgx x <pkg> <outdir> <path>...` extracts files and directories, with `#progress` lines.
 - **Windows only for now:** `crypto.cpp` uses Windows CNG.
 
@@ -103,7 +105,8 @@ Set `PS5IMG_DLL=<path>\ps5pkg.format` to run it through the DLL exports, as ArcL
 
 Not tested on a console. The plugin as a whole is GPL-3.0-or-later. The package reading core is
 GPL-2.0-or-later, so it can also be built into GPL-2.0 projects:
-- `src/common.*`, `src/crypto.*`, `src/source.h`, `src/fs.h`, `src/pfs.*`, `src/pkg.*`
+- `src/common.*`, `src/crypto.*`, `src/source.h`, `src/fs.h`, `src/pfs.*`, `src/pkg.*`, `src/exfat.*`, `src/ufs2.*`,
+  `src/image.*`, `src/filesource.*`
 - `src/naps.*` and `src/kraken.*`, rewritten from the format notes; see [docs/kraken.md](docs/kraken.md) and
   [docs/naps-kraken.md](docs/naps-kraken.md)
 

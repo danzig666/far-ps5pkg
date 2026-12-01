@@ -1,7 +1,9 @@
-// ps5pkgx: lists and extracts files of PS4/PS5 fake/debug packages using only the GPL-2.0 core
-// (no 7-Zip interfaces). Meant for scripts and launchers.
+// ps5pkgx: lists and extracts files of PS4/PS5 fake/debug packages and of .ffpfsc, .ffpfs, .ffpkg
+// (UFS2) and exFAT images, using only the GPL-2.0 core (no 7-Zip interfaces). The format is detected
+// from the contents. Meant for scripts and launchers.
 //
 //   ps5pkgx l <package>                      one entry per line: "D|F <size> <path>"; "#" lines describe it
+//                                            ("# image pkg|ffpfsc|ffpfs|ffpkg|exfat" first)
 //   ps5pkgx x <package> <outdir> <path>...   extracts the named files and directories (recursively),
 //                                            printing "#progress <done> <total>" lines
 //
@@ -9,6 +11,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "../src/filesource.h"
+#include "../src/image.h"
 #include "../src/pkg.h"
 
 #include <algorithm>
@@ -44,10 +47,12 @@ fs::path to_path(const std::string& utf8) {
 #endif
 }
 
-int list(PkgVolume& v) {
+int list(Volume& v, ImageKind kind) {
+  printf("# image %s\n", image_kind_name(kind));
   printf("# kind %s\n", wide_to_utf8(v.kind()).c_str());
-  printf("# content_id %s\n", wide_to_utf8(v.content_id()).c_str());
-  std::string note = wide_to_utf8(v.note());
+  auto* pkg = dynamic_cast<PkgVolume*>(&v);
+  if (pkg) printf("# content_id %s\n", wide_to_utf8(pkg->content_id()).c_str());
+  std::string note = pkg ? wide_to_utf8(pkg->note()) : std::string();
   for (size_t a = 0, b; a < note.size(); a = b + 1) {
     b = note.find('\n', a);
     if (b == std::string::npos) b = note.size();
@@ -58,7 +63,7 @@ int list(PkgVolume& v) {
   return 0;
 }
 
-int extract(PkgVolume& v, const std::string& outdir, const std::vector<std::string>& wanted) {
+int extract(Volume& v, const std::string& outdir, const std::vector<std::string>& wanted) {
   const auto& es = v.entries();
   std::vector<std::string> paths(es.size());
   for (size_t i = 0; i < es.size(); i++) paths[i] = clean(wide_to_utf8(es[i].path));
@@ -121,8 +126,9 @@ int run(const std::vector<std::string>& a) {
     return 2;
   }
   try {
-    auto v = PkgVolume::open(std::make_shared<FileSource>(a[1]));
-    if (a[0] == "l") return list(*v);
+    ImageKind kind = ImageKind::Pkg;
+    auto v = open_image(std::make_shared<FileSource>(a[1]), &kind);
+    if (a[0] == "l") return list(*v, kind);
     return extract(*v, a[2], std::vector<std::string>(a.begin() + 3, a.end()));
   } catch (const std::exception& e) {
     fprintf(stderr, "error: %s\n", e.what());

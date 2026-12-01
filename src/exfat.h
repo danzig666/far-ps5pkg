@@ -1,4 +1,6 @@
 // exFAT volume images (raw, no partition table), as used by PS5 backup images.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
 #include "fs.h"

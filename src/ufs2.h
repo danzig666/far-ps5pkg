@@ -1,4 +1,6 @@
 // FreeBSD UFS2 volume images (PS5 .ffpkg backups, PS4 download0 images).
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
 #include "fs.h"
