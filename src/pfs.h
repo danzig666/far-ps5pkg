@@ -1,4 +1,6 @@
 // PlayStation File System (PFS) images and PFSC compressed files.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
 #include "fs.h"

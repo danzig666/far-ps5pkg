@@ -1,4 +1,6 @@
 // Filesystem/container model shared by readers and writers.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
 #include "source.h"

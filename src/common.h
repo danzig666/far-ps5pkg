@@ -1,4 +1,6 @@
 // Shared helpers: integer packing, errors, strings, time conversion.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
 #include <cstdint>

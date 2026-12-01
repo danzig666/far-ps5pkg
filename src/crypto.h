@@ -1,4 +1,6 @@
 // Hashes and ciphers needed for PKG/PFS (Windows CNG + a small Keccak).
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
 #include "source.h"
