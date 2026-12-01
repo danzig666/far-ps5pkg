@@ -2,9 +2,12 @@
 //
 //   krakencheck <package.pkg> [-every=N] [-threads=N] [-max=N]
 //   krakencheck <package.pkg> [-hash=<path>]... [-big=N]
+//   krakencheck <package.pkg> [-every=N] [-max=N] -bench=<rounds> | -fuzz=<copies>
 //
 // -every=N checks every N-th span (in stored order), -max=N stops after N checked spans. -hash and
-// -big print the SHA-256 of the named files and of the N largest game files. Built with
+// -big print the SHA-256 of the named files and of the N largest game files. -bench times decoding
+// from memory on one thread; -fuzz decodes into exact-size buffers, also corrupted copies of each
+// span (build it with a sanitizer, e.g. MSVC /fsanitize=address). Built with
 // KRAKEN_ORACLE defined and an older decoder linked in as kraken_oracle_decode_block, it also
 // compares every decoded span byte for byte with that decoder's output (see docs/kraken.md).
 //
@@ -194,13 +197,66 @@ static int run_bench(NapsImage& img, const std::vector<size_t>& todo, int rounds
   return 0;
 }
 
+// -fuzz=N: decodes every chosen span into a buffer of exactly its size, then N corrupted copies of it
+// (random byte changes or a truncation), each in exact-size buffers. Build with a sanitizer to catch
+// reads or writes outside them; corrupted input must fail cleanly or decode to something.
+static int run_fuzz(NapsImage& img, const std::vector<size_t>& todo, int variants) {
+  const auto& spans = img.spans();
+  uint64_t seed = 0x9E3779B97F4A7C15ull;
+  auto rnd = [&seed] {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    return seed;
+  };
+  size_t ok = 0, failed = 0, mismatch = 0, valid = 0;
+  for (size_t k = 0; k < todo.size(); k++) {
+    const auto& s = spans[todo[k]];
+    int flags = 0, first = 0;
+    NapsImage::kraken_params(s, flags, first);
+    Bytes payload = img.read_stored(s);
+    {
+      std::vector<u8> a(s.ulen);
+      Bytes in(payload);
+      KrakenStatus st = kraken_decode_block(in.data(), in.size(), flags, first, a.data(), a.size());
+#ifdef KRAKEN_ORACLE
+      std::vector<u8> b(s.ulen);
+      KrakenStatus so = kraken_oracle_decode_block(payload.data(), payload.size(), flags, first, b.data(), b.size());
+      if (st != so || (st == KrakenStatus::Success && a != b)) mismatch++;
+#endif
+      valid += st == KrakenStatus::Success;
+    }
+    for (int v = 0; v < variants; v++) {
+      Bytes in(payload);
+      if (v % 4 == 3 && in.size() > 1) {
+        in.resize((size_t)(rnd() % in.size()));
+      } else {
+        int changes = 1 + (int)(rnd() % 8);
+        for (int c = 0; c < changes && !in.empty(); c++) in[(size_t)(rnd() % in.size())] ^= (u8)(1 + rnd() % 255);
+      }
+      std::vector<u8> out(s.ulen);
+      int f = flags, fc = first;
+      if (v % 16 == 5) fc = (int)(rnd() % (in.size() + 1));
+      KrakenStatus st = kraken_decode_block(in.data(), in.size(), f, fc, out.data(), out.size());
+      (st == KrakenStatus::Success ? ok : failed)++;
+    }
+    if ((k + 1) % 2000 == 0) {
+      printf("  %zu/%zu spans\n", k + 1, todo.size());
+      fflush(stdout);
+    }
+  }
+  printf("fuzz: %zu spans decoded correctly (%zu differ from the oracle); corrupted copies: %zu failed cleanly, %zu decoded\n",
+         valid, mismatch, failed, ok);
+  return mismatch ? 1 : 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: krakencheck <package.pkg> [-every=N] [-threads=N] [-max=N] [-hash=<path>] [-big=N]\n");
     return 2;
   }
   size_t every = 1, maxn = SIZE_MAX, big = 0;
-  int bench = 0;
+  int bench = 0, fuzz = 0;
   unsigned threads = std::max(1u, std::thread::hardware_concurrency());
   std::vector<std::wstring> hash_paths;
   for (int i = 2; i < argc; i++) {
@@ -211,6 +267,7 @@ int wmain(int argc, wchar_t** argv) {
     else if (a.rfind(L"-hash=", 0) == 0) hash_paths.push_back(a.substr(6));
     else if (a.rfind(L"-big=", 0) == 0) big = (size_t)_wtoi64(a.c_str() + 5);
     else if (a.rfind(L"-bench=", 0) == 0) bench = std::max(1, _wtoi(a.c_str() + 7));
+    else if (a.rfind(L"-fuzz=", 0) == 0) fuzz = std::max(1, _wtoi(a.c_str() + 6));
   }
   try {
     if (!hash_paths.empty() || big) return hash_files(argv[1], hash_paths, big);
@@ -235,6 +292,7 @@ int wmain(int argc, wchar_t** argv) {
     for (size_t k = 0; k < order.size() && todo.size() < maxn; k += every) todo.push_back(order[k]);
     printf("%zu spans, %zu Kraken, checking %zu with %u threads\n", spans.size(), order.size(), todo.size(), threads);
     if (bench) return run_bench(*img, todo, bench);
+    if (fuzz) return run_fuzz(*img, todo, fuzz);
 
     std::atomic<size_t> next{0}, done{0}, fails{0}, unsupported{0}, mismatches{0}, oracle_fails{0};
     std::atomic<uint64_t> in_bytes{0}, out_bytes{0}, t_new_us{0}, t_old_us{0};

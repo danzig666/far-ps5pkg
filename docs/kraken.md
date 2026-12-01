@@ -137,4 +137,21 @@ byte for byte. For example, the GPL-3 translation from commit `3f7f634`:
 - **File level:** files read through the package reader with each decoder have identical SHA-256 hashes.
   Checked: `eboot.bin`, `param.sfx`, `sce_sys/disc_info.dat`, `ampr_emu.index` and the largest data file,
   a 583 MB video.
-- **Speed:** about 255 MB/s of output per thread, against about 350 MB/s for the old decoder.
+- **Speed:** measured with `krakencheck -every=70 -bench=3`: every 70th span (10,207 spans, 2.2 GB out),
+  decoded from memory on one thread.
+
+  | Build | This decoder | Old decoder |
+  |---|---|---|
+  | MSVC `/O2` | 978 MB/s | 464 MB/s |
+  | GCC 15 `-O3` | 1128 MB/s | 503 MB/s |
+
+  - **Bit readers:** refill from one 8-byte load while 8 bytes of their range remain.
+  - **Huffman streams:** decode five symbols per stream per refill, from 16-bit table entries.
+  - **Copies:** matches and literals are copied (or, for "sub" literals, added with SSE2) in 8- or
+    16-byte chunks. The literal buffer keeps 16 spare bytes. Chunks may write past a run, but never
+    past the output buffer.
+- **Memory safety:** `krakencheck -fuzz` under MSVC AddressSanitizer reported nothing.
+  - **Default build:** 3,000 spans and 24,000 corrupted copies.
+  - **With `KRAKEN_UNTESTED_PATHS`:** 2,000 spans and 32,000 corrupted copies.
+  - **Outcome:** corrupted copies either failed cleanly or decoded to some output. There is no checksum,
+    so corruption in literal data can't be detected.
