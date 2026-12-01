@@ -19,7 +19,7 @@ verified) are in [docs/](docs/README.md).
 | PFS holding one image (MkPFS/ShadowMountPlus `.ffpfsc`) — shows the files of the inner exFAT/UFS2/PFS | `.ffpfsc` | yes | yes (PFSC zlib compressed, multithreaded) |
 | plain PFS image | `.ffpfs`, `.pfs` | yes (incl. per-file PFSC) | yes (uncompressed) |
 | PS4 fake PKG | `.pkg` | yes: metadata entries + game files | no |
-| PS5 debug/fake PKG | `.pkg` | yes: metadata entries + game files (NAPS/Kraken "nwonly", PFSC or plain inner image) | no |
+| PS5 debug/fake PKG | `.pkg` | yes: metadata entries + game files (NAPS/Kraken "nwonly", PFSC or plain inner image) | command line only, through Sony's Publishing Tools (see [Creating a PS5 package](#creating-a-ps5-package-ps5img-c-pkg)) |
 
 PS5 packages are read in place: only the NAPS spans a read touches are Kraken-decoded (in parallel for large
 reads), so a 200 GB package opens in seconds. Spans that use a KDE predictor or byte shuffling are rejected
@@ -92,8 +92,39 @@ ps5img x <image> <outdir> [path...] extract (optionally only some paths)
 ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir> [-label=X] [-free=MiB] [-inner=..] [-x=N] [-store]   (format from the extension if omitted)
 ps5img a <image> <srcdir> [destdir] add / replace
 ps5img d <image> <path>...          delete
+ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=0-9] [-chunks=N] [-verify] [-keep] [-force]
 ```
 Set `PS5IMG_DLL=<path>\ps5pkg.format` to run it through the DLL exports, as ArcLite does.
+
+### Creating a PS5 package: `ps5img c pkg`
+
+`ps5img c pkg game.pkg PPSA01234-app\` builds a PS5 fake package (the "nwonly" layout) from
+a game folder. ps5img does not sign or encrypt anything itself: it
+prepares a Publishing Tools project from the folder and runs **Sony's `prospero-pub-cmd.exe`**, which you
+need to have (the fpkg builder toolchains ship it). ps5img finds it from `-pubcmd=<exe or folder>`, the
+`PS5IMG_PUBCMD` environment variable, the folder of `ps5img.exe`, or `PATH`.
+
+What it does with the folder (which is never changed):
+- every file goes into PlayGo chunk 0, except files Publishing Tools generates itself or refuses
+  (`sce_sys/` `pfs-version.dat`, `playgo-*.dat`, `imagedigs.dat`, `license.*`, `about/`, `*.dds`, …, and
+  `sce_suppl/`, `sce_sc/`, `playgo-languages/`); it lists what it left out;
+- `sce_sys/keystone` is made new for the passcode (`ks_create`); the default passcode is 32 zeros;
+- `sce_sys/param.json` goes in with `applicationDrmType` `standard` and an `attributePub` (size class)
+  chosen from the folder size, as the SDK 2.79 tools expect;
+- `sce_sys/playgo-scenario.json` is used when present, otherwise one default scenario; each chunk
+  language gets a 1 MiB placeholder under `playgo-languages/`;
+- SELF files with the old magic or a misaligned `.sceversion` trailer go in as repaired copies;
+- the project and Publishing Tools' temporary files go to `<out.pkg>.work` beside the package and are
+  deleted afterwards (`-keep` keeps them). Publishing Tools also writes `<out.pkg>.naps_metric.json`.
+
+`-level` is the Kraken compression level (Publishing Tools' default is 7), `-chunks` the PlayGo chunk
+count (default 100), `-verify` runs `img_verify` with format and integrity checks afterwards, and `-force`
+replaces an existing package.
+
+Limits: application packages only (no patches or add-ons). Icons must already be PNG: `icon0`, `pic0` and
+`pic1` 8-bit RGB, `pic2` 8-bit RGBA (no DDS conversion). Publishing Tools accepts only ASCII file names
+without `< > ; %` or `..`, and source paths under 260 characters; ps5img checks this first and lists the
+offending files. Non-ASCII folder names on the way to the game folder are passed as short (8.3) paths.
 
 ## How it was checked
 - every writable format round-trips (create, add/replace, delete) through the DLL exports;

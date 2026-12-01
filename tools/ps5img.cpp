@@ -5,11 +5,15 @@
 //   ps5img x <image> <outdir>              extract everything
 //   ps5img t <image>                       read every file (integrity test)
 //   ps5img c [fmt] <image> <srcdir> [-label=X] [-free=MiB] [-inner=exfat|ufs2|pfs] [-x=N] [-store]
+//   ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=N]
+//            [-chunks=N] [-verify] [-keep] [-force]
+//                                          PS5 fake package, built by Sony's Publishing Tools
 //   ps5img a <image> <srcdir> [dest/]      add / replace files
 //   ps5img d <image> <path>...             delete files or directories
 //   fmt: ffpkg exfat ffpfsc ffpfs
 #include "../src/handler.h"
 #include "../src/fs.h"
+#include "pkgmake.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -335,7 +339,9 @@ int wmain(int argc, wchar_t** argv) {
     fprintf(stderr,
             "usage:\n  ps5img l|t <image>\n  ps5img x <image> <outdir> [path...]\n"
             "  ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir> [-label=X] [-free=MiB] [-inner=exfat|ufs2|pfs] "
-            "[-x=level] [-store]\n  ps5img a <image> <srcdir> [destdir]\n  ps5img d <image> <path>...\n");
+            "[-x=level] [-store]\n"
+            "  ps5img c pkg <out.pkg> <srcdir> [-pubcmd=<prospero-pub-cmd.exe>] [-passcode=X] [-level=0-9] "
+            "[-chunks=N] [-verify] [-keep] [-force]\n  ps5img a <image> <srcdir> [destdir]\n  ps5img d <image> <path>...\n");
     return 2;
   }
   std::wstring cmd = argv[1];
@@ -412,8 +418,8 @@ int wmain(int argc, wchar_t** argv) {
         die("cannot tell the format from '%ls'; use .ffpkg .exfat .ffpfsc .ffpfs, or give it: ps5img c <fmt> <image> <srcdir>",
             argv[2]);
     }
-    if (argc < a + 2) die("usage: ps5img c [ffpkg|exfat|ffpfsc|ffpfs] <image> <srcdir>");
-    if (fmt == kFmtPkg) die("creating .pkg files is not supported");
+    if (argc < a + 2) die("usage: ps5img c [ffpkg|exfat|ffpfsc|ffpfs|pkg] <image> <srcdir>");
+    if (fmt == kFmtPkg) return pkg_make(argv[a], argv[a + 1], parse_opts(argc, argv, a + 2));
     auto* cb = new UpdateCb;
     CMyComPtr<IArchiveUpdateCallback> c = cb;
     scan_dir(argv[a + 1], L"", cb->items);

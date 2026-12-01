@@ -229,6 +229,40 @@ def dump_inner(img):
         p('inner.sb.' + name, hex(le(f, sb, so)))
     dump_words('inner.sb', sb, 0x50, 0x400, 'le')
     p('inner.sb.tail_nonzero', sum(1 for b in sb[0x400:] if b))
+    bs = le('I', sb, 0x20)
+    nin = le('q', sb, 0x30)
+    itab = le('q', sb, 0xd8)
+    inodes = []
+    for i in range(nin):
+        q = itab * bs + i * 0xa8
+        inodes.append(dict(mode=le('H', img, q), nlink=le('H', img, q + 2), flags=le('I', img, q + 4),
+                           size=le('q', img, q + 8), size2=le('q', img, q + 0x10), off=le('q', img, q + 0x60),
+                           times=[le('q', img, q + 0x18 + 8 * k) for k in range(4)],
+                           nsec=[le('I', img, q + 0x38 + 4 * k) for k in range(4)],
+                           rest=img[q + 0x40:q + 0x60].hex() + '|' + img[q + 0x68:q + 0xa8].hex()))
+    for i, n in enumerate(inodes):
+        p('inner.inode[%d]' % i, 'mode=%04x nlink=%d flags=%x size=%#x size2=%#x off=%#x rest=%s' % (
+            n['mode'], n['nlink'], n['flags'], n['size'], n['size2'], n['off'], n['rest'].rstrip('0|') or '0'))
+        p('inner.inode[%d].times' % i, ' '.join(str(t) for t in n['times'] + n['nsec']))
+
+    def dirents(n):
+        res, e, end = [], n['off'], n['off'] + n['size']
+        while e < end:
+            ci, t, nl, es = le('I', img, e), le('i', img, e + 4), le('i', img, e + 8), le('i', img, e + 12)
+            if es == 0:
+                break
+            res.append((img[e + 16:e + 16 + nl].decode('latin1'), ci, t, es))
+            e += es
+        return res
+
+    def walk(i, path, depth):
+        for name, ci, t, es in dirents(inodes[i]):
+            n = inodes[ci]
+            p('inner.dirent %s/%s' % (path, name), 'ino=%d type=%d entsize=%d off=%#x size=%#x' % (ci, t, es, n['off'], n['size']))
+            if t == 3 and name not in ('.', '..') and depth < 12:
+                walk(ci, path + '/' + name, depth + 1)
+
+    walk(0, '', 0)
 
 
 def main():
