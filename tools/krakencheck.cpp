@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cwctype>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -257,6 +258,7 @@ int wmain(int argc, wchar_t** argv) {
   }
   size_t every = 1, maxn = SIZE_MAX, big = 0;
   int bench = 0, fuzz = 0;
+  bool stats = false;
   unsigned threads = std::max(1u, std::thread::hardware_concurrency());
   std::vector<std::wstring> hash_paths;
   for (int i = 2; i < argc; i++) {
@@ -268,6 +270,7 @@ int wmain(int argc, wchar_t** argv) {
     else if (a.rfind(L"-big=", 0) == 0) big = (size_t)_wtoi64(a.c_str() + 5);
     else if (a.rfind(L"-bench=", 0) == 0) bench = std::max(1, _wtoi(a.c_str() + 7));
     else if (a.rfind(L"-fuzz=", 0) == 0) fuzz = std::max(1, _wtoi(a.c_str() + 6));
+    else if (a == L"-stats") stats = true;
   }
   try {
     if (!hash_paths.empty() || big) return hash_files(argv[1], hash_paths, big);
@@ -291,6 +294,22 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<size_t> todo;
     for (size_t k = 0; k < order.size() && todo.size() < maxn; k += every) todo.push_back(order[k]);
     printf("%zu spans, %zu Kraken, checking %zu with %u threads\n", spans.size(), order.size(), todo.size(), threads);
+    if (stats) {
+      std::map<std::string, size_t> modes;
+      size_t stored = 0, holes = 0;
+      for (const auto& s : spans) {
+        int f, fc;
+        bool kraken = NapsImage::kraken_params(s, f, fc);
+        if (!kraken && s.clen == s.ulen) stored++;
+        else if (!kraken) holes++;
+        char key[64];
+        snprintf(key, sizeof key, "even=%d odd=%d %s", s.even, s.odd, kraken ? "kraken" : s.clen == s.ulen ? "stored" : "zero");
+        modes[key]++;
+      }
+      printf("spans: %zu, stored %zu, zero %zu, kraken %zu\n", spans.size(), stored, holes, order.size());
+      for (const auto& m : modes) printf("  %6zu  %s\n", m.second, m.first.c_str());
+      return 0;
+    }
     if (bench) return run_bench(*img, todo, bench);
     if (fuzz) return run_fuzz(*img, todo, fuzz);
 
