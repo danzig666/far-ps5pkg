@@ -66,9 +66,17 @@ To uninstall, delete `ps5pkg.format` from the `Formats` folder.
 Needs Visual Studio 2022 (or Build Tools) with the C++ workload:
 
 ```powershell
-.\build.cmd        # -> build\ps5pkg.format, build\ps5img.exe
+.\build.cmd        # -> build\ps5pkg.format, build\ps5img.exe, build\krakencheck.exe
 .\install.ps1
 ```
+
+**Package-reading core:** `CMakeLists.txt` builds just the core as a static library (`ps5pkg_core`) for use
+in other programs. It needs no 7-Zip or Far interfaces and builds with MSVC or MinGW GCC.
+- **Licence:** with `-DPS5PKG_GPL2_ONLY=ON` the library is GPL-2.0-or-later throughout.
+- **`ps5pkgx`:** a small command-line tool on top of the core.
+  - `ps5pkgx l <pkg>` lists the package.
+  - `ps5pkgx x <pkg> <outdir> <path>...` extracts files and directories, with `#progress` lines.
+- **Windows only for now:** `crypto.cpp` uses Windows CNG.
 
 Options in ArcLite's create/update "parameters" field (or `ps5img -name=value`): `label=`, `free=<MiB spare>`,
 `inner=exfat|ufs2|pfs` (ffpfsc), `x=<zlib level>`, `mt=<threads>`, `store` (ffpfsc without compression),
