@@ -253,12 +253,13 @@ static int run_fuzz(NapsImage& img, const std::vector<size_t>& todo, int variant
 
 int wmain(int argc, wchar_t** argv) {
   if (argc < 2) {
-    fprintf(stderr, "usage: krakencheck <package.pkg> [-every=N] [-threads=N] [-max=N] [-hash=<path>] [-big=N]\n");
+    fprintf(stderr, "usage: krakencheck <package.pkg> [-every=N] [-threads=N] [-max=N] [-hash=<path>] [-big=N] [-stats] [-inner=<out.bin>]\n");
     return 2;
   }
   size_t every = 1, maxn = SIZE_MAX, big = 0;
   int bench = 0, fuzz = 0;
   bool stats = false;
+  std::wstring inner_out;
   unsigned threads = std::max(1u, std::thread::hardware_concurrency());
   std::vector<std::wstring> hash_paths;
   for (int i = 2; i < argc; i++) {
@@ -271,6 +272,7 @@ int wmain(int argc, wchar_t** argv) {
     else if (a.rfind(L"-bench=", 0) == 0) bench = std::max(1, _wtoi(a.c_str() + 7));
     else if (a.rfind(L"-fuzz=", 0) == 0) fuzz = std::max(1, _wtoi(a.c_str() + 6));
     else if (a == L"-stats") stats = true;
+    else if (a.rfind(L"-inner=", 0) == 0) inner_out = a.substr(7);
   }
   try {
     if (!hash_paths.empty() || big) return hash_files(argv[1], hash_paths, big);
@@ -284,6 +286,20 @@ int wmain(int argc, wchar_t** argv) {
 #ifdef KRAKEN_ORACLE
     g_open_with_oracle = false;
 #endif
+    if (!inner_out.empty()) {
+      FILE* f = _wfopen(inner_out.c_str(), L"wb");
+      if (!f) throw std::runtime_error("cannot create the -inner file");
+      std::vector<u8> buf(1 << 20);
+      for (u64 o = 0, n = img->size(); o < n;) {
+        size_t k = (size_t)std::min<u64>(buf.size(), n - o);
+        img->read(o, buf.data(), k);
+        fwrite(buf.data(), 1, k, f);
+        o += k;
+      }
+      fclose(f);
+      printf("wrote the inner image (%llu bytes)\n", (unsigned long long)img->size());
+      return 0;
+    }
     const auto& spans = img->spans();
     std::vector<size_t> order;
     for (size_t i = 0; i < spans.size(); i++) {
