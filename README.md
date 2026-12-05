@@ -15,6 +15,8 @@ fake packages (`ps5img c pkg`, through Sony's Publishing Tools).
 Format notes (byte layouts, key derivation, the PS5 NAPS/Kraken layer, ArcLite internals, how everything was
 verified) are in [docs/](docs/README.md).
 
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
 | Format | Extensions | Read | Write |
 |---|---|---|---|
 | UFS2 image (ShadowMountPlus `.ffpkg`, PS4 download0) | `.ffpkg` | yes | yes (newfs-style, 64 KiB blocks) |
