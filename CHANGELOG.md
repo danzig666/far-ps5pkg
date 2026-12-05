@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 (2026-12-05)
 
 - **Kraken decoding about 26 % faster** (995 → 1254 MB/s per thread, MSVC, from memory):
   - per-thread scratch memory instead of zero-filled buffers per half;
@@ -15,7 +15,9 @@
   - [naps-kraken.md](docs/naps-kraken.md): NAPS findings reported by ProsperoPkgTool, each compared with
     this reader.
 - **Moved out:** the `ps5img` command-line tool now lives in its own repository,
-  [danzig666/ps5img](https://github.com/danzig666/ps5img), with this repository as a submodule.
+  [danzig666/ps5img](https://github.com/danzig666/ps5img), with this repository as a submodule. The
+  release zip no longer contains `ps5img.exe`; get it from ps5img's releases.
+- **Changelog:** this file, also included in the release zip.
 
 ## 1.3.0 (2026-12-01)
 
