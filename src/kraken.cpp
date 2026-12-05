@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -170,6 +171,16 @@ class LsbBits {
       win_ |= b << have_;
       have_ += 8;
     }
+  }
+  // Bytes of the range not yet loaded.
+  size_t left() const { return n_ - taken_; }
+  // refill() without its checks: needs left() >= 8. Takes at most 7 bytes.
+  void refill_fast() {
+    uint64_t v = back_ ? bswap64(load64le(p_ + n_ - taken_ - 8)) : load64le(p_ + taken_);
+    win_ |= v << have_;
+    int k = (63 - have_) >> 3;
+    taken_ += (size_t)k;
+    have_ += 8 * k;
   }
   // Without refilling: the caller refilled and stays within the 57 bits that guarantees.
   uint64_t bits() const { return win_; }
@@ -426,7 +437,25 @@ void huffman_streams(const HuffTable& t, const byte* p, const byte* end, size_t 
   size_t rest = (size_t)(end - p) - a_len;
   LsbBits a(p, a_len), b(p + a_len, rest, true), c(p + a_len, rest);
   size_t i = 0;
-  // a refill leaves at least 57 bits: five symbols of at most 11 bits per stream
+  // A refill leaves at least 57 bits: five symbols of at most 11 bits per stream. While each stream
+  // has 8 bytes left a refill needs no checks; it takes at most 7 bytes, so a stream with L bytes
+  // left allows (L - 1) / 7 such refills. Count them ahead and run that many passes unchecked.
+  auto fast = [](size_t l) -> size_t { return l >= 8 ? (l - 1) / 7 : 0; };
+  for (;;) {
+    size_t passes = std::min({(n - i) / 15, fast(a.left()), fast(b.left()), fast(c.left())});
+    if (!passes) break;
+    for (size_t e = i + 15 * passes; i < e; i += 15) {
+      a.refill_fast();
+      b.refill_fast();
+      c.refill_fast();
+      byte* o = out + i;
+      for (int k = 0; k < 15; k += 3) {
+        o[k] = huff_symbol(t, a);
+        o[k + 1] = huff_symbol(t, b);
+        o[k + 2] = huff_symbol(t, c);
+      }
+    }
+  }
   for (; i + 15 <= n; i += 15) {
     a.refill();
     b.refill();
@@ -448,7 +477,8 @@ void huffman_streams(const HuffTable& t, const byte* p, const byte* end, size_t 
 
 void decode_huffman(const byte* p, size_t n, byte* out, size_t outn, int halves) {
   MsbBits br(p, n);
-  std::vector<std::pair<int, int>> codes;
+  static thread_local std::vector<std::pair<int, int>> codes;
+  codes.clear();
   if (!br.bit())
     read_code_lengths_v1(br, codes);
   else if (!br.bit())
@@ -807,54 +837,85 @@ uint32_t read_distance(MsbBits& r, uint32_t code) {
   return 0x7EFF00u + (v << 12) + r.get(12);
 }
 
+// Fixed-size copies. Callers make sure every byte read is inside its buffer and every byte written
+// is below the end of the half; bytes written past a run are rewritten later, before anything reads
+// them.
+inline void copy16(byte* d, const byte* s) { _mm_storeu_si128((__m128i*)d, _mm_loadu_si128((const __m128i*)s)); }
+inline void copy8(byte* d, const byte* s) {
+  uint64_t v;
+  memcpy(&v, s, 8);
+  memcpy(d, &v, 8);
+}
+// d[0..8) = s[0..8) + b[0..8), bytewise
+inline void add8(byte* d, const byte* s, const byte* b) {
+  _mm_storel_epi64((__m128i*)d, _mm_add_epi8(_mm_loadl_epi64((const __m128i*)s), _mm_loadl_epi64((const __m128i*)b)));
+}
+inline void add16(byte* d, const byte* s, const byte* b) {
+  _mm_storeu_si128((__m128i*)d, _mm_add_epi8(_mm_loadu_si128((const __m128i*)s), _mm_loadu_si128((const __m128i*)b)));
+}
+
 // Copies a match of mlen bytes from `from` (before o) to o. Chunks may write up to 15 bytes past the
 // match, never past oend: later output overwrites them, and nothing reads them before that.
 inline void copy_match(byte* o, const byte* from, size_t mlen, const byte* oend) {
   const size_t dist = (size_t)(o - from);
   size_t j = 0;
   if (dist >= 16) {
-    for (; j < mlen && (size_t)(oend - o) - j >= 16; j += 16)
-      _mm_storeu_si128((__m128i*)(o + j), _mm_loadu_si128((const __m128i*)(from + j)));
+    for (; j < mlen && (size_t)(oend - o) - j >= 16; j += 16) copy16(o + j, from + j);
   } else if (dist >= 8) {
-    for (; j < mlen && (size_t)(oend - o) - j >= 8; j += 8) memcpy(o + j, from + j, 8);
+    for (; j < mlen && (size_t)(oend - o) - j >= 8; j += 8) copy8(o + j, from + j);
   }
   for (; j < mlen; j++) o[j] = from[j];
 }
 
-// Copies k literal bytes; lit has 16 readable bytes past k. Like copy_match, chunks may write past
-// the run but never past oend.
-inline void copy_literals(byte* o, const byte* lit, size_t k, const byte* oend) {
-  size_t j = 0;
-  for (; j < k && (size_t)(oend - o) - j >= 16; j += 16)
-    _mm_storeu_si128((__m128i*)(o + j), _mm_loadu_si128((const __m128i*)(lit + j)));
-  for (; j < k; j++) o[j] = lit[j];
-}
-
-// o[j] = lit[j] + o[j + last] for k bytes ("sub" literals); last <= -8; lit has 16 readable bytes
-// past k. Short runs are done in one 8-byte step when the output has room.
-inline void add_literals(byte* o, const byte* lit, size_t k, ptrdiff_t last, const byte* oend) {
-  if (k <= 8 && (size_t)(oend - o) >= 8) {
-    __m128i a = _mm_loadl_epi64((const __m128i*)lit);
-    __m128i b = _mm_loadl_epi64((const __m128i*)(o + last));
-    _mm_storel_epi64((__m128i*)o, _mm_add_epi8(a, b));
+// k literal bytes, exactly: reads lit[0..k) and writes o[0..k). With `delta`, o[j] = lit[j] +
+// o[j + last] ("sub" literals), last <= -8.
+inline void put_literals_exact(byte* o, const byte* lit, size_t k, bool delta, ptrdiff_t last) {
+  if (!delta) {
+    memcpy(o, lit, k);
     return;
   }
   size_t j = 0;
-  if (last <= -16) {
-    for (; j + 16 <= k; j += 16) {
-      __m128i a = _mm_loadu_si128((const __m128i*)(lit + j));
-      __m128i b = _mm_loadu_si128((const __m128i*)(o + j + last));
-      _mm_storeu_si128((__m128i*)(o + j), _mm_add_epi8(a, b));
-    }
-  }
-  if (last <= -8) {
-    for (; j + 8 <= k; j += 8) {
-      __m128i a = _mm_loadl_epi64((const __m128i*)(lit + j));
-      __m128i b = _mm_loadl_epi64((const __m128i*)(o + j + last));
-      _mm_storel_epi64((__m128i*)(o + j), _mm_add_epi8(a, b));
-    }
-  }
+  if (last <= -16)
+    for (; j + 16 <= k; j += 16) add16(o + j, lit + j, o + j + last);
+  if (last <= -8)
+    for (; j + 8 <= k; j += 8) add8(o + j, lit + j, o + j + last);
   for (; j < k; j++) o[j] = (byte)(lit[j] + o[(ptrdiff_t)j + last]);
+}
+
+// Working memory of one LZ half, kept per thread and never cleared: decoded arrays are written
+// before they are read, and bounds come from the array headers.
+constexpr size_t kMaxHalf = 0x20000;
+constexpr size_t kLitSlack = 64;  // readable bytes after the literals, for whole-chunk copies
+struct LzScratch {
+  byte lits[kMaxHalf + kLitSlack];
+  byte cmds[kMaxHalf];
+  byte ocodes[kMaxHalf];
+  byte olow[kMaxHalf];
+  byte lcodes[kMaxHalf / 4];
+  int32_t offs[kMaxHalf];
+  uint32_t longs[kMaxHalf / 4];
+  uint32_t lens[kMaxHalf / 4];
+};
+
+LzScratch& lz_scratch() {
+  static thread_local std::unique_ptr<LzScratch> s;
+  if (!s) s.reset(new LzScratch);  // default-initialized: not cleared
+  return *s;
+}
+
+// An array at p: a stored one is used where it is, an entropy-coded one is decoded into buf (cap
+// bytes). Advances p past it.
+const byte* get_array(const byte*& p, const byte* end, byte* buf, size_t cap, size_t* got) {
+  ArrayHeader h = read_array_header(p, end);
+  if (h.type == 0) {
+    need(h.csize <= cap);
+    const byte* r = p + h.hdr;
+    p += h.hdr + h.csize;
+    *got = h.csize;
+    return r;
+  }
+  p += decode_array(p, end, buf, cap, got, 0);
+  return buf;
 }
 
 // Decodes one LZ chunk of `len` bytes at base[pos]. Matches may reach back to base[0].
@@ -862,8 +923,8 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
   const byte* p = src;
   const byte* end = src + n;
   byte* o = base + pos;
-  byte* oend = o + len;
-  need(n >= 13);
+  byte* const oend = o + len;
+  need(n >= 13 && len <= kMaxHalf);
   if (pos == 0) {  // the very first bytes are stored raw
     need(len >= 8);
     memcpy(o, p, 8);
@@ -880,32 +941,32 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
     if (excess > 0x1F) excess = 0x20 + ((excess & 0x1F) | (size_t)*p++ << 5);
   }
 
-  // 16 spare bytes after the literals let short literal runs be copied in one 16-byte chunk
-  std::vector<byte> lits(len + 16), cmds(len);
+  LzScratch& s = lz_scratch();
   size_t nlit = 0, ncmd = 0;
-  p += decode_array(p, end, lits.data(), len, &nlit, 0);
-  p += decode_array(p, end, cmds.data(), len, &ncmd, 0);
+  const byte* lit = get_array(p, end, s.lits, len, &nlit);
+  // bytes readable from the literals onwards: the chunk itself, or the scratch slack
+  const byte* const lit_safe = lit == s.lits ? s.lits + nlit + kLitSlack : end;
+  const byte* const cmds = get_array(p, end, s.cmds, len, &ncmd);
   need(end - p >= 3);
   int scale = 0;
-  std::vector<byte> ocodes(ncmd), olow;
+  const byte* ocodes;
+  const byte* olow = nullptr;
   size_t noff = 0;
   if (p[0] & 0x80) {  // offsets as (code, scaled) with an optional low-part array
     untested();
     scale = p[0] - 0x7F;
     p++;
-    p += decode_array(p, end, ocodes.data(), ncmd, &noff, 0);
+    ocodes = get_array(p, end, s.ocodes, ncmd, &noff);
     if (scale != 1) {
-      olow.resize(noff);
       size_t got = 0;
-      p += decode_array(p, end, olow.data(), noff, &got, 0);
+      olow = get_array(p, end, s.olow, noff, &got);
       need(got == noff);
     }
   } else {
-    p += decode_array(p, end, ocodes.data(), ncmd, &noff, 0);
+    ocodes = get_array(p, end, s.ocodes, ncmd, &noff);
   }
-  std::vector<byte> lcodes(len >> 2);
   size_t nlen = 0;
-  p += decode_array(p, end, lcodes.data(), lcodes.size(), &nlen, 0);
+  const byte* lcodes = get_array(p, end, s.lcodes, len >> 2, &nlen);
 
   // Extra bits for the offsets: alternately a forward stream (A) and a backward one (B) over what is
   // left of the chunk. Long lengths are in the same streams, or with the excess flag in a trailing
@@ -922,7 +983,7 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
   } else {
     for (size_t i = 0; i < nlen; i++) nlong += lcodes[i] == 255;
   }
-  std::vector<int32_t> offs(noff);
+  int32_t* const offs = s.offs;
   if (scale == 0) {
     size_t i = 0;
     for (; i + 2 <= noff; i += 2) {
@@ -934,16 +995,14 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
   for (size_t i = 0; scale != 0 && i < noff; i++) {
     MsbBits& r = (i & 1) ? b : a;
     uint32_t c = ocodes[i];
-    {
-      int s = (int)(c >> 3);
-      need(s <= 26);
-      uint32_t v = ((8u + (c & 7)) << s) | r.get(s);
-      offs[i] = 8 - (int32_t)v;
-      if (scale != 1) offs[i] = scale * offs[i] - olow[i];
-    }
+    int sh = (int)(c >> 3);
+    need(sh <= 26);
+    uint32_t v = ((8u + (c & 7)) << sh) | r.get(sh);
+    offs[i] = 8 - (int32_t)v;
+    if (scale != 1) offs[i] = scale * offs[i] - olow[i];
   }
   need(nlong <= nlen);
-  std::vector<uint32_t> longs(nlong);
+  uint32_t* const longs = s.longs;
   // a long length: z zero bits, then z + 7 bits starting with the terminating one, minus 64
   auto read_long = [](MsbBits& r) -> uint32_t {
     int zz = r.zeros();
@@ -961,7 +1020,7 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
     need(xa.bytes_used() + xb.bytes_used() == excess);
   }
   need(a.bytes_used() + b.bytes_used() == tail);
-  std::vector<uint32_t> lens(nlen);
+  uint32_t* const lens = s.lens;
   size_t li = 0;
   for (size_t i = 0; i < nlen; i++) {
     uint32_t v = lcodes[i];
@@ -973,44 +1032,61 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
   }
   need(li == nlong);
 
-  // execute the commands: literals, then a match from a recent or a new offset
-  const byte* lit = lits.data();
-  const byte* lit_end = lit + nlit;
+  // Execute the commands: literals, then a match from a recent or a new offset. Short runs and
+  // matches are copied in whole chunks when the output and the literals have room, so the common
+  // case needs no loop and no branch on the exact length.
+  const byte* const lit_end = lit + nlit;
   size_t oi = 0, lni = 0;
-  int32_t recent[3] = {-8, -8, -8};
-  int32_t last = -8;
-  auto put_literals = [&](size_t k) {
+  int32_t r0 = -8, r1 = -8, r2 = -8;  // recent offsets, most recent first
+  for (size_t ci = 0; ci < ncmd; ci++) {
+    const uint32_t c = cmds[ci];
+    size_t k = c & 3;
+    const uint32_t mcode = (c >> 2) & 0xF, which = c >> 6;
+    if (k == 3) {
+      need(lni < nlen);
+      k = lens[lni++];
+    }
     need(k <= (size_t)(lit_end - lit) && k <= (size_t)(oend - o));
-    if (delta_literals) {
-      need((size_t)(o - base) >= (size_t)-last);
-      add_literals(o, lit, k, last, oend);
+    const size_t room = (size_t)(oend - o), lroom = (size_t)(lit_safe - lit);
+    if (!delta_literals) {
+      if (k <= 16 && room >= 16 && lroom >= 16) {
+        copy16(o, lit);
+      } else if (k <= 64 && room >= 64 && lroom >= 64) {
+        copy16(o, lit);
+        copy16(o + 16, lit + 16);
+        copy16(o + 32, lit + 32);
+        copy16(o + 48, lit + 48);
+      } else {
+        memcpy(o, lit, k);
+      }
     } else {
-      copy_literals(o, lit, k, oend);
+      need((size_t)(o - base) >= (size_t)-(ptrdiff_t)r0);
+      if (r0 > -8) {
+        put_literals_exact(o, lit, k, true, r0);
+      } else if (k <= 16 && room >= 16 && lroom >= 16) {
+        add8(o, lit, o + r0);
+        add8(o + 8, lit + 8, o + 8 + r0);
+      } else if (k <= 64 && room >= 64 && lroom >= 64) {
+        if (r0 <= -16) {
+          for (int j = 0; j < 64; j += 16) add16(o + j, lit + j, o + j + r0);
+        } else {
+          for (int j = 0; j < 64; j += 8) add8(o + j, lit + j, o + j + r0);
+        }
+      } else {
+        put_literals_exact(o, lit, k, true, r0);
+      }
     }
     o += k;
     lit += k;
-  };
-  for (size_t ci = 0; ci < ncmd; ci++) {
-    uint32_t c = cmds[ci];
-    size_t litlen = c & 3;
-    uint32_t mcode = (c >> 2) & 0xF, which = c >> 6;
-    if (litlen == 3) {
-      need(lni < nlen);
-      litlen = lens[lni++];
-    }
-    put_literals(litlen);
-    int32_t off;
-    if (which == 3) {
-      need(oi < noff);
-      off = offs[oi++];
-      recent[2] = recent[1];
-      recent[1] = recent[0];
-    } else {
-      off = recent[which];
-      for (uint32_t k = which; k > 0; k--) recent[k] = recent[k - 1];
-    }
-    recent[0] = off;
-    last = off;
+
+    // the offset: recent slot `which` moves to the front, 3 takes the next new one
+    const int32_t cand[4] = {r0, r1, r2, oi < noff ? offs[oi] : 0};
+    const int32_t off = cand[which];
+    r2 = which >= 2 ? r1 : r2;
+    r1 = which >= 1 ? r0 : r1;
+    r0 = off;
+    oi += which == 3;
+
     size_t mlen;
     if (mcode != 15) {
       mlen = mcode + 2;
@@ -1020,12 +1096,29 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
     }
     need(off < 0 && (size_t)(-(int64_t)off) <= (size_t)(o - base));
     need(mlen <= (size_t)(oend - o));
-    copy_match(o, o + off, mlen, oend);
+    const byte* from = o + off;
+    if (mlen <= 16 && off <= -8 && (size_t)(oend - o) >= 16) {
+      copy8(o, from);
+      copy8(o + 8, from + 8);
+    } else if (mlen <= 32 && off <= -8 && (size_t)(oend - o) >= 32) {
+      if (off <= -16) {
+        copy16(o, from);
+        copy16(o + 16, from + 16);
+      } else {  // 8 <= distance < 16: each 8-byte chunk reads only bytes already written
+        copy8(o, from);
+        copy8(o + 8, from + 8);
+        copy8(o + 16, from + 16);
+        copy8(o + 24, from + 24);
+      }
+    } else {
+      copy_match(o, from, mlen, oend);
+    }
     o += mlen;
   }
   need(oi == noff && lni == nlen);
   need((size_t)(oend - o) == (size_t)(lit_end - lit));
-  put_literals((size_t)(oend - o));
+  if (delta_literals) need((size_t)(o - base) >= (size_t)-(ptrdiff_t)r0);
+  put_literals_exact(o, lit, (size_t)(oend - o), delta_literals, r0);
 }
 
 // One NAPS half: LZ chunk, stored bytes or a bare entropy array.
