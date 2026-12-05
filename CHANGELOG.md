@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: GCC/MinGW builds crashed** with heap corruption (0xC0000374) when a thread that had decoded
+  Kraken data exited. 1.4.0's per-thread scratch memory is replaced by a small shared pool. The MSVC
+  builds in the 1.4.0 release (and ps5img 1.1.1) were not affected. With GCC 15.2, decoding is about
+  9 % faster than 1.3.0 (1152 → 1255 MB/s per thread).
+
 ## 1.4.0 (2026-12-05)
 
 - **Kraken decoding about 26 % faster** (995 → 1254 MB/s per thread, MSVC, from memory):

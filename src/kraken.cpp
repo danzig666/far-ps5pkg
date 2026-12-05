@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -477,8 +478,8 @@ void huffman_streams(const HuffTable& t, const byte* p, const byte* end, size_t 
 
 void decode_huffman(const byte* p, size_t n, byte* out, size_t outn, int halves) {
   MsbBits br(p, n);
-  static thread_local std::vector<std::pair<int, int>> codes;
-  codes.clear();
+  std::vector<std::pair<int, int>> codes;
+  codes.reserve(256);
   if (!br.bit())
     read_code_lengths_v1(br, codes);
   else if (!br.bit())
@@ -897,11 +898,42 @@ struct LzScratch {
   uint32_t lens[kMaxHalf / 4];
 };
 
-LzScratch& lz_scratch() {
-  static thread_local std::unique_ptr<LzScratch> s;
-  if (!s) s.reset(new LzScratch);  // default-initialized: not cleared
-  return *s;
-}
+// Scratch areas are lent from a small shared pool and returned after the half, so no thread owns
+// one: per-thread objects with destructors crash at thread exit with MinGW's static runtime. The
+// pool keeps as many areas as there were concurrent decodes; they are freed at process exit.
+class ScratchLease {
+ public:
+  ScratchLease() {
+    Pool& p = pool();
+    {
+      std::lock_guard<std::mutex> lk(p.mu);
+      if (!p.free.empty()) {
+        s_ = p.free.back().release();
+        p.free.pop_back();
+      }
+    }
+    if (!s_) s_ = new LzScratch;  // default-initialized: not cleared
+  }
+  ~ScratchLease() {
+    Pool& p = pool();
+    std::lock_guard<std::mutex> lk(p.mu);
+    p.free.emplace_back(s_);
+  }
+  ScratchLease(const ScratchLease&) = delete;
+  ScratchLease& operator=(const ScratchLease&) = delete;
+  LzScratch& get() { return *s_; }
+
+ private:
+  struct Pool {
+    std::mutex mu;
+    std::vector<std::unique_ptr<LzScratch>> free;
+  };
+  static Pool& pool() {
+    static Pool p;
+    return p;
+  }
+  LzScratch* s_ = nullptr;
+};
 
 // An array at p: a stored one is used where it is, an entropy-coded one is decoded into buf (cap
 // bytes). Advances p past it.
@@ -941,7 +973,8 @@ void decode_lz_chunk(const byte* src, size_t n, byte* base, size_t pos, size_t l
     if (excess > 0x1F) excess = 0x20 + ((excess & 0x1F) | (size_t)*p++ << 5);
   }
 
-  LzScratch& s = lz_scratch();
+  ScratchLease lease;
+  LzScratch& s = lease.get();
   size_t nlit = 0, ncmd = 0;
   const byte* lit = get_array(p, end, s.lits, len, &nlit);
   // bytes readable from the literals onwards: the chunk itself, or the scratch slack

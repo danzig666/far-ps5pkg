@@ -145,12 +145,15 @@ byte for byte. For example, the GPL-3 translation from commit `3f7f634`:
   | MSVC `/O2` | 978 MB/s | 464 MB/s |
   | GCC 15 `-O3` | 1128 MB/s | 503 MB/s |
 
-  **December 2026 rework:** about 26 % faster: 995 → 1254 MB/s, MSVC `/O2`, same benchmark,
-  10,214 spans. GCC was not measured again. Some ideas came from reading the Rust decoder of
+  **December 2026 rework:** same benchmark, 10,214 spans:
+  - MSVC `/O2`: 995 → 1254 MB/s, about 26 % faster;
+  - GCC 15.2 `-O3` (WinLibs, as AnyPS5 builds it): 1152 → 1255 MB/s, about 9 % faster. Some ideas came from reading the Rust decoder of
   [kraken-mount](https://github.com/quer3q/kraken-mount) (GPL-3); none of its code was copied. The
   changes:
-  - **No allocation per half:** the arrays of an LZ half go into a per-thread scratch area that is never
-    cleared, instead of about eight zero-filled `std::vector`s per half.
+  - **No allocation per half:** the arrays of an LZ half go into a scratch area that is never cleared,
+    instead of about eight zero-filled `std::vector`s per half. Scratch areas are lent from a small
+    shared pool. A `thread_local` with a destructor was tried first: GCC/MinGW builds linked with the
+    static runtime then corrupted the heap when a decoding thread exited.
   - **Stored arrays stay in place:** a stored (type 0) array is read where it lies in the chunk, not
     copied first.
   - **Whole-chunk copies:** literal runs up to 16 or 64 bytes and matches up to 16 or 32 bytes are copied
@@ -161,7 +164,8 @@ byte for byte. For example, the GPL-3 translation from commit `3f7f634`:
   - **Checks:**
     - all 714,965 Astro Bot spans are byte-identical to the previous decoder (commit `58ae728`);
     - a GTA VI sample of 30,000 spans (every 20th) is byte-identical;
-    - `-fuzz` under AddressSanitizer reported nothing for 3,000 spans and 24,000 corrupted copies.
+    - `-fuzz` under AddressSanitizer reported nothing for 3,000 spans and 24,000 corrupted copies;
+    - a GCC build checked every 20th Astro Bot span (35,749) on 4 threads: byte-identical.
 
   - **Bit readers:** refill from one 8-byte load while 8 bytes of their range remain.
   - **Huffman streams:** decode five symbols per stream per refill, from 16-bit table entries.
